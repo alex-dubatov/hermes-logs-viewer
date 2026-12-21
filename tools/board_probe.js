@@ -59,21 +59,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const dump = async (label) => {
     const info = await page.evaluate(() => {
-      const sel = document.querySelector(".hlv-board-block select");
-      if (!sel) return { missing: true };
-      const r = sel.getBoundingClientRect();
-      const cs = getComputedStyle(sel);
+      const list = document.querySelector(".hlv-board-list");
+      if (!list) return { missing: true };
+      const tabs = Array.from(document.querySelectorAll(".hlv-board-tab"));
+      const r = list.getBoundingClientRect();
+      const cs = getComputedStyle(list);
       return {
-        value: sel.value,
-        options: Array.from(sel.options).map((o) => o.value + " | " + o.textContent),
+        active: tabs.filter((t) => t.getAttribute("aria-pressed") === "true")
+          .map((t) => t.getAttribute("data-board-slug")),
+        tabs: tabs.map((t) => t.getAttribute("data-board-slug") + " | " + t.textContent +
+          " | pressed=" + t.getAttribute("aria-pressed")),
         box: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
-        css: { display: cs.display, visibility: cs.visibility, maxWidth: cs.maxWidth,
-               opacity: cs.opacity, pointerEvents: cs.pointerEvents, zIndex: cs.zIndex },
+        css: { display: cs.display, flexDirection: cs.flexDirection,
+               overflowX: cs.overflowX, overflowY: cs.overflowY,
+               scrollWidth: list.scrollWidth, clientWidth: list.clientWidth },
         rows: document.querySelectorAll(".hlv-row").length,
         boardsInRows: Array.from(new Set(Array.from(document.querySelectorAll(".hlv-row"))
           .map((n) => (n.getAttribute("title") || "").split("· board ")[1] || "?"))),
         counts: (document.querySelector(".hlv-hints") || {}).textContent,
-        hint: sel.title,
+        hint: tabs[0] ? tabs[0].title : "",
       };
     });
     console.log("\n=== " + label + " ===");
@@ -87,16 +91,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log("shot → " + process.argv[shotArg + 1]);
   }
 
-  // Switch to the second board through the real <select> the user clicks.
-  const target = before.options.length > 2 ? before.options[2].split(" | ")[0] : "";
+  // Switch to the second board through the real tab the user clicks.
+  const target = before.tabs.length > 2 ? before.tabs[2].split(" | ")[0] : "";
   if (target) {
-    await page.selectOption(".hlv-board-block select", target);
+    await page.click('.hlv-board-tab[data-board-slug="' + target + '"]');
     await sleep(2500);
     const after = await dump("after selecting " + target);
     // And after a poll cycle, to see whether the choice sticks.
     await sleep(6000);
     const later = await dump("after a poll cycle");
-    console.log("\nsticky: " + (later.value === target) +
+    console.log("\nsticky: " + (later.active.length === 1 && later.active[0] === target) +
       ", rows narrowed: " + (later.boardsInRows.length === 1 &&
         later.boardsInRows[0] === target));
   }

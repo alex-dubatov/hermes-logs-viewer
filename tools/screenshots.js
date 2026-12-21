@@ -82,7 +82,7 @@ async function shot(page, name) {
   await settle(page, 3500);
 
   // Pick the demo board so only fake cards are in frame.
-  await page.selectOption(".hlv-board-block select", BOARD);
+  await page.click('.hlv-board-tab[data-board-slug="' + BOARD + '"]');
   await settle(page, 3000);
 
   // 1. Общий вид — список задач слева, живой лог справа.

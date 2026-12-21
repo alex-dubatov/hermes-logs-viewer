@@ -201,6 +201,15 @@ store**, and the card points at it with the `owner_admitted` event (its payload 
   comes from the store path the board recorded (`/profiles/<name>/state.db`), never
   from the card's assignee — after a handoff those differ. On a single-session card
   there are no dividers: there is nothing to divide;
+- **every message names the model its call was made on**, when the store knows it:
+  `--- assistant #63846 · executor-cloud · deepseek-v4.1-flash`. The store has no model
+  column on a message row — the model lives on the SESSION row, so a normal turn inherits
+  the session's model (the whole claim runs through one model). A **failed** turn records
+  the model it was attempted on in `display_metadata.error_surface`, and that per-call
+  value wins over the session's. `model_source` says which of the two answered, and the
+  tooltip says it in words. A store that does not name a model (an older Hermes) shows no
+  model at all instead of a guess. In a multi-session card the divider names the model of
+  each stretch too (`сессия 2 · reviewer · модель: … · сообщений: 131`);
 - **the counter on the tab is the card's whole transcript** — the number after
   `транскрипт ·` is the card's message count across every session (`total` from the
   route). It used to be the length of the rendered slice, so on a long card it froze
@@ -261,7 +270,16 @@ that field when a card is created.
   write is the same bundled `PATCH` (`assignee`, an empty string clears it). If the card's
   current executor is a profile that is no longer installed, it is kept as an option
   marked “(не установлен)” so the closed control shows the real value instead of the first
-  entry of the list. **Enter** saves, **Esc** cancels;
+  entry of the list. **Enter** saves, **Esc** cancels. **Under the executor the card
+  names the model it will run on** (see below);
+- **the model under the executor** — the card shows which model the assigned profile runs
+  on (`модель: opencode-go · deepseek-v4.1-flash`), read from the profile's `config.yaml`
+  by the bundled `/profiles` route. A per-task `model_override` wins over it and is shown
+  in the card's own colour with a tooltip saying it is an override; a card with no
+  executor says `модель: не назначена`, and a profile that is gone (or names no model)
+  says `модель: не известна` instead of inventing a pair. While the combobox is open the
+  line follows the **draft** profile, so picking another executor shows that profile's
+  model before the write;
 - **The pencil sits to the RIGHT of the value it edits** — next to the priority number,
   the title, the runtime and the executor, on the same line. That is how it reads as
   “this pencil edits this value” instead of as an unrelated button nearby;
@@ -722,7 +740,7 @@ for that status:
 - for the other live cards, equal priorities are decided by activity freshness, then
   `board` and `id` — the order is stable and does not jump between polls.
 
-**«Все доски» is ordered by the same rule, not by board.** The merged list used to be
+**The merged view (no board selected) is ordered by the same rule, not by board.** The merged list used to be
 built board by board (each board's rows sorted, then concatenated), which repeated every
 status once per board: `running, ready, done` of board A, then the same for board B. On
 one board the reader gets status groups, and that is what the merged view gives too —
@@ -870,18 +888,35 @@ the bar, and they apply **to every marked card**:
 
 ### Boards and statuses
 
-- the board selector in the header filters the list; “All boards” (the merged view) comes
-  first. The choice is remembered in `localStorage` and survives a reload; if a board
-  disappears, the filter returns to “All boards” by itself;
-- **the board label is shown in full.** The selector used to be capped at 180px, and a
-  native `<select>` does not ellipsize — it just cuts the text: on this data
-  `hlv-mem — Bench (memory)` did not fit by 23px and `hypercube — Hyper-Cube` by 8px, and
-  the closed selector read as “hypercube — Hyp…” — that is, as a broken switcher. It now has
-  its own class `.hlv-board-select` (`width: auto; max-width: 100%`), and the full label is
-  duplicated in `title` for the case when the room really is short; the actual clipping is
-  measured in the browser against an uncapped
- twin of the same selector (`tools/board_label_fit.js`), not “by eye”;
-- the **“archived”** checkbox lives under the board selector, in the same block;
+- the board switcher sits at the **top of the tab as a horizontal list** of board names (it
+  used to be a combo box). The row scrolls sideways when there are more boards than fit.
+  There is no separate “All boards” item: the merged view is the **no-board state** — no
+  board tab is pressed. Clicking a board selects it and filters the list; clicking the
+  selected board again clears the selection and returns to the merged view. The choice is
+  remembered in `localStorage` and survives a reload; if a board disappears, the selection
+  clears by itself;
+- **the board label is its human-readable title only** — the slug is not shown. A board
+  ships its title as `name` in the API payload; when a payload carries neither `name` nor
+  `title`, the label falls back to a humanized slug (never the raw slug), then to a neutral
+  label — so the list stays readable without exposing slugs. All labels are shown in full:
+  each board is a tab sized to its label (`.hlv-board-tab`, `flex: 0 0 auto`), the row
+  scrolls instead of clipping, and the label is duplicated in `title`; the rendered result
+  is measured in the browser (`tools/board_label_fit.js`), not “by eye”;
+- the **“archived”** checkbox lives beside the board list, in the same top block;
+- **a selected board has a tasks / settings switch** beside the board list and the
+  “archived” checkbox. “задачи” is the usual list + card view; “настройки” replaces the
+  whole task view with the selected board's settings as returned by the bundled
+  `GET /api/plugins/kanban/boards`: name, slug, description, project, default workdir and
+  workspace kind, icon, colour, creation date, whether it is the core-current board, live
+  task counts by status, database path and archive flag. Clearing the board selection (or
+  creating/opening a card) returns to the task view;
+- **archiving a board requires modal confirmation.** The “Отправить в архив” button in the
+  settings pane only opens the confirmation dialog; “Отмена”, Escape or a backdrop click
+  leaves the board untouched. “В архив” calls
+  `DELETE /api/plugins/kanban/boards/<slug>` (the default archive action), then removes the
+  board's tab and cards from the UI at once, clears the selection and returns to the merged
+  task view with a short “доска … в архиве” note. The built-in `default` board cannot be
+  archived, so its button is disabled and says why;
 - each of the **9 statuses has its own badge colour** — the palette is taken from the
   bundled kanban plugin (`.hermes-kanban-dot-*`), not invented here;
 - the counters in the header count **what is shown** (with a board picked — its tasks);
@@ -1154,9 +1189,9 @@ Poll frequencies: the task list 2 s, the log 1.2 s, **the transcript 2 s**, **th
 ## Verification
 
 `tests/render_test.js` is a stand that loads `dist/index.js` into **jsdom**, boots a real
-React and talks to the **live dashboard**, then clicks on the real UI. **360 checks**: the
-header layout (including that the board label fits the selector and that the selector carries
-a `title`), the badge rules for all 9 statuses, the absence of rounded corners, search (by
+React and talks to the **live dashboard**, then clicks on the real UI. **417 checks**: the
+header layout (including the horizontal board list, that no board is selected by default and
+that each board tab carries a `title`), the badge rules for all 9 statuses, the absence of rounded corners, search (by
 title, by description, **by task id and by its beginning**, an empty result, the clear
 button), **the tab strip and the «оборвать воркер» button** (see the paragraph below), the
 “main” tab with a live round-trip of a description edit and **a check that the
@@ -1394,9 +1429,8 @@ browser. **21 checks**, three viewports:
 
 The same place checks the **priority label** on the rendered cards (every one has it, the
 number matches `data-priority`) and **search by task id** (exactly one match). Separately —
-**board label clipping**: it is measured against an uncapped twin of the same selector, not
-“by eye” and not against a hard-coded arrow width; that is exactly what the
-`.hlv-board-select` fix was verified with.
+**board tab clipping**: each tab is measured for a clipped label in the browser; that is the
+same rendered check the old `.hlv-board-select` fix used to get.
 
 ```bash
 PLAYWRIGHT_PATH=<path to playwright> CHROME_PATH=<path to chrome> \
@@ -1441,7 +1475,7 @@ and a store of the **old scheme** (without the `tool_calls`/`reasoning` columns)
 is. The stand is self-contained: it needs neither a live dashboard nor `hermes_cli`.
 
 ```bash
-python3 tests/test_transcript.py      # 141/141 checks passed
+python3 tests/test_transcript.py      # 149/149 checks passed
 ```
 
 **The card worked by several profiles** is pinned at both levels. The route (in the same
@@ -1463,6 +1497,22 @@ single-session one), so the check does not rot.
 ```bash
 PLAYWRIGHT_PATH=<path to playwright> CHROME_PATH=<path to chrome> \
   node tools/transcript_profiles_check.js homm3   # 14/14 checks passed
+```
+
+**The MODEL labels are pinned the same way.** `tools/model_labels_check.js` drives the live
+pane in real Chromium and compares it with the route that feeds it, message by message:
+under the executor, `модель: <provider> · <model>` sits **below** the profile value (a
+geometry check, not just a text one) and equals the pair `/profiles` names for that profile;
+in the transcript, **every** rendered message's `data-model` equals the route's model for the
+same `local_id`, every message with a model carries a chip with exactly that text, and a
+message whose store names no model carries **no** chip (nothing is invented). A failed turn —
+the one case where the row records its own model — is checked to show that per-call model
+rather than the session's. The card is picked at run time: the one with the most distinct
+session models and with a per-call model, so the check does not rot.
+
+```bash
+PLAYWRIGHT_PATH=<path to playwright> CHROME_PATH=<path to chrome> \
+  node tools/model_labels_check.js hypercube   # 17/17 checks passed
 ```
 
 The same file checks the **live model stream** (`GET /tasks/{id}/live`): the stream file is
@@ -1540,8 +1590,8 @@ node tools/css_probe.js                 # OK: the "main" pane is a vertical flow
 Separate dashboard probes, the ones that found the causes:
 
 ```bash
-node tools/board_probe.js      # what the selector actually does: value, options, filter, localStorage
-node tools/board_label_fit.js  # does the label fit (compared with an uncapped twin)
+node tools/board_probe.js      # what the board list actually does: active tab, filter, localStorage
+node tools/board_label_fit.js  # does each board tab show its label without clipping
 ```
 
 The first of them also explains why the page has to be opened as

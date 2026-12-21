@@ -577,7 +577,7 @@ console.log("\nстенд: лог " + LINES + " строк, до и после "
       "либо запустить стенд с HLV_BENCH_PROFILE=<профиль>, где он включён.");
   }
   await sleep(2500);
-  await page.selectOption(".hlv-board-block select", BOARD).catch(() => {});
+  await page.click('.hlv-board-tab[data-board-slug="' + BOARD + '"]').catch(() => {});
   await sleep(2500);
   await selectBenchRow();
   await sleep(2000);

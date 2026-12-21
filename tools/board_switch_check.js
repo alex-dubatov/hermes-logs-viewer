@@ -131,10 +131,21 @@ function check(name, ok, extra) {
   console.log((ok ? "PASS " : "FAIL ") + name + (extra !== undefined ? "  — " + extra : ""));
 }
 
-function setSelectValue(node, value) {
-  const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value");
-  desc.set.call(node, value);
-  node.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+function clickNode(node) {
+  node.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+}
+
+function selectBoard(slug) {
+  if (!slug) {
+    // No board selected: click the active tab to clear it.
+    const active = $(".hlv-board-tab.active");
+    if (active) clickNode(active);
+    return;
+  }
+  const tab = $$(".hlv-board-tab").find(
+    (t) => t.getAttribute("data-board-slug") === slug);
+  if (!tab) throw new Error("нет вкладки доски " + slug);
+  if (tab.getAttribute("aria-pressed") !== "true") clickNode(tab);
 }
 
 async function waitFor(fn, ms) {
@@ -252,13 +263,12 @@ async function main() {
     mixed.length > 0, mixed.map(([s, set]) => s + ":" + set.size).join(","));
 
   // --- 4. switching a board shows only that board, in the same order ---
-  const boardSel = $(".hlv-board-select");
   const selectorOrder = Object.keys(boardCounts).sort(
     (a, b) => (a === "default" ? -1 : b === "default" ? 1 : a < b ? -1 : a > b ? 1 : 0)
   );
   const boardsWithTasks = selectorOrder.filter((b) => boardCounts[b] > 0).slice(0, 3);
   for (const slug of boardsWithTasks) {
-    setSelectValue(boardSel, slug);
+    selectBoard(slug);
     await sleep(600);
     const shown = rowIds();
     const foreign = shown.filter((id) => (boardOf.get(id) || "?") !== slug);
@@ -268,16 +278,20 @@ async function main() {
     check("  порядок тот же, что в общем списке",
       JSON.stringify(shown) === JSON.stringify(expected),
       shown.length + " строк против " + expected.length);
+    check("  вкладка доски отмечена выбранной",
+      $('.hlv-board-tab[data-board-slug="' + slug + '"]').getAttribute("aria-pressed") === "true");
   }
 
-  // Back to the merged view and make sure nothing stuck.
-  setSelectValue(boardSel, "");
+  // Back to the merged view (no board selected) and make sure nothing stuck.
+  selectBoard("");
   await sleep(600);
   const back = rowIds();
-  check("возврат на «все доски»: смешения не осталось",
+  check("возврат к списку без выбранной доски: смешения не осталось",
     back.filter((id) => boardOf.get(id) === undefined).length === 0 &&
       new Set(back).size === back.length,
     back.length + " строк");
+  check("ни одна вкладка доски не выбрана",
+    $$(".hlv-board-tab.active").length === 0);
 
   // --- 5. gateway badge ------------------------------------------------
   const gw = $(".hlv-gateway");

@@ -116,38 +116,43 @@ const probeList = (page) => page.evaluate(() => {
   await page.waitForSelector(".hlv-row", { timeout: 20000 });
   await sleep(4000);
 
-  // --- board selector: does the label FIT? -----------------------------
-  // The reported "переключатель досок поломался". Clipping is measured against
-  // a REFERENCE: an unconstrained twin of the same select (same options, same
-  // font, no max-width) that the browser sizes to its widest option. Comparing
-  // against that avoids hardcoding how wide this Chromium reserves for the
-  // dropdown arrow, which is what made a first, guessed-at threshold fail.
+  // --- board selector: a horizontal list, labels shown in full ----------
+  // The reported "переключатель досок поломался" was a clipped native select;
+  // the switcher is now a row of tabs. Check that the row scrolls sideways
+  // and that no tab clips its own label (a tab sizes to its content).
   const fit = await page.evaluate(() => {
-    const sel = document.querySelector(".hlv-board-block select");
-    const cs = getComputedStyle(sel);
-    const ref = document.createElement("select");
-    for (const o of sel.options) ref.appendChild(o.cloneNode(true));
-    ref.style.cssText = "position:absolute;left:-9999px;top:0;width:auto;max-width:none;" +
-      "font:" + cs.font + ";padding:" + cs.padding + ";border:0;";
-    document.body.appendChild(ref);
-    const refW = Math.ceil(ref.getBoundingClientRect().width);
-    ref.remove();
-    const got = Math.ceil(sel.getBoundingClientRect().width);
-    const g = document.createElement("canvas").getContext("2d");
-    g.font = cs.font;
-    const widest = Array.from(sel.options)
-      .map((o) => ({ t: o.textContent, w: Math.ceil(g.measureText(o.textContent).width) }))
-      .sort((a, b) => b.w - a.w)[0];
+    const list = document.querySelector(".hlv-board-list");
+    const cs = list ? getComputedStyle(list) : null;
+    const tabs = Array.from(document.querySelectorAll(".hlv-board-tab"));
     return {
-      got, refW, clippedBy: refW - got, widest,
-      hasTitle: !!sel.getAttribute("title"), title: sel.getAttribute("title"),
+      exists: !!list,
+      flexDirection: cs && cs.flexDirection,
+      overflowX: cs && cs.overflowX,
+      overflowY: cs && cs.overflowY,
+      tabs: tabs.length,
+      hasSelect: !!document.querySelector(".hlv-board-block select"),
+      hasVsyo: list ? list.textContent.indexOf("Все доски") !== -1 : false,
+      clipped: tabs.filter((t) => t.scrollWidth > t.clientWidth + 1)
+        .map((t) => t.textContent),
+      hasTitles: tabs.length > 0 && tabs.every((t) => !!t.title),
+      slugPair: tabs.filter((t) =>
+        (t.textContent || "").trim() === (t.getAttribute("data-board-slug") || "") ||
+        (t.textContent || "").indexOf((t.getAttribute("data-board-slug") || "") + " — ") !== -1
+      ).map((t) => t.textContent),
     };
   });
-  check("подпись доски помещается в селектор целиком",
-    fit.clippedBy <= 0,
-    "нужно " + fit.refW + "px, есть " + fit.got + "px («" + fit.widest.t + "»)" +
-      (fit.clippedBy > 0 ? " — обрезано на " + fit.clippedBy + "px" : ""));
-  check("у селектора есть подсказка с полным именем доски", fit.hasTitle, fit.title);
+  check("список досок — горизонтальный скроллер",
+    fit.exists && fit.flexDirection === "row" && fit.overflowX === "auto" &&
+      fit.overflowY === "hidden",
+    fit.flexDirection + "/" + fit.overflowX + "/" + fit.overflowY);
+  check("комбобокс досок убран", !fit.hasSelect);
+  check("в списке досок нет «Все доски»", !fit.hasVsyo);
+  check("подписи досок не обрезаны",
+    fit.clipped.length === 0,
+    fit.clipped.length ? fit.clipped.join(", ") : fit.tabs + " вкладок");
+  check("у вкладок есть подсказка с полным именем доски", fit.hasTitles);
+  check("в подписях вкладок нет slug", fit.slugPair.length === 0,
+    fit.slugPair.length ? fit.slugPair.join(", ") : "только названия досок");
 
   // --- variant 1: above 380px -> a horizontal LIST ----------------------
   let s = await probeList(page);

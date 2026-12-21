@@ -56,7 +56,7 @@
   var PROFILES_POLL_MS = 30000; // installed profiles change even more rarely
   var FOLLOW_MS = 500;          // autoscroll watchdog cadence
   var BOTTOM_THRESHOLD = 80; // px from the bottom that still counts as "at bottom"
-  var ALL_BOARDS = "";       // board-filter value behind the "Все доски" option
+  var ALL_BOARDS = "";       // no board selected: the merged view of every board
   var BOARD_KEY = "hlv.board";      // localStorage key for the board filter
   // How many transcript messages one poll asks for. The store's message ids
   // are monotonic, so a poll only ever asks for what came AFTER the last id
@@ -865,7 +865,9 @@ function Page() {
     var sortTick = sortTickState[0];
     var setSortTick = sortTickState[1];
 
-    // Board filter for the left list. ALL_BOARDS ("") = every board.
+    // Board filter for the left list. ALL_BOARDS ("") = no board selected,
+    // which is the merged view of every board; a horizontal board list at the
+    // top selects one board at a time, with no separate "all boards" item.
     var boardState = useState(readStoredBoard());
     var board = boardState[0];
     var setBoard = boardState[1];
@@ -875,6 +877,67 @@ function Page() {
     var boardsState = useState([]);
     var boards = boardsState[0];
     var setBoards = boardsState[1];
+
+    // Board view: "tasks" is the usual list + card panes, "settings" shows the
+    // selected board's own properties. Only meaningful while a board is
+    // selected; clearing the board falls back to the tasks view.
+    var boardViewState = useState("tasks");
+    var boardView = boardViewState[0];
+    var setBoardView = boardViewState[1];
+    // Board archive confirmation dialog: null = closed, else the board slug
+    // whose modal is open. The board is only archived after the explicit
+    // confirm button — opening the modal changes nothing on the server.
+    var archiveBoardState = useState(null);
+    var archiveBoard = archiveBoardState[0];
+    var setArchiveBoard = archiveBoardState[1];
+    var archiveBoardBusyState = useState(false);
+    var archiveBoardBusy = archiveBoardBusyState[0];
+    var setArchiveBoardBusy = archiveBoardBusyState[1];
+    var archiveBoardErrorState = useState("");
+    var archiveBoardError = archiveBoardErrorState[0];
+    var setArchiveBoardError = archiveBoardErrorState[1];
+    // Short-lived outcome note in the board block ("доска … в архиве").
+    var boardNoteState = useState({ kind: "", text: "" });
+    var boardNote = boardNoteState[0];
+    var setBoardNote = boardNoteState[1];
+
+    // One mapper for the bundled `/boards` payload. The settings pane reads
+    // every field, so the full board object is kept here (not only the four
+    // fields the switcher itself needed).
+    function mapBoard(b) {
+      // Title is the human-readable board name; never fall back to the raw
+      // slug here — boardTitle() humanizes a missing name instead.
+      var boardTitleText = String(b.title || b.name || "").trim();
+      return {
+        slug: b.slug,
+        name: b.name || boardTitleText,
+        title: boardTitleText,
+        description: b.description || "",
+        icon: b.icon || "",
+        color: b.color || "",
+        default_workdir: b.default_workdir || "",
+        default_workspace_kind: b.default_workspace_kind || "scratch",
+        project_id: b.project_id || "",
+        project_name: b.project_name || "",
+        created_at: b.created_at || null,
+        archived: b.archived === true,
+        is_current: b.is_current === true,
+        counts: b.counts || {},
+        total: typeof b.total === "number" ? b.total : 0,
+        db_path: b.db_path || "",
+      };
+    }
+
+    // Pull the board list now (used by the poller and right after archiving a
+    // board so the tab disappears without waiting for the 15 s tick).
+    function loadBoards() {
+      return fetchJSON(KANBAN_API + "/boards").then(function (r) {
+        if (!r || r.__error || !r.boards) return r;
+        setBoards(r.boards.map(mapBoard));
+        setCurrentBoard(r.current || "");
+        return r;
+      });
+    }
 
     // --- Search over title + description ----------------------------------
     // Filters the left list as the user types (no debounce, no Enter).
@@ -1123,21 +1186,8 @@ function Page() {
     useEffect(function () {
       var stop = false;
       function tick() {
-        fetchJSON(KANBAN_API + "/boards").then(function (r) {
-          if (stop || r.__error || !r.boards) return;
-          setBoards(
-            r.boards.map(function (b) {
-              return {
-                slug: b.slug,
-                name: b.name || b.slug,
-                default_workdir: b.default_workdir || "",
-                default_workspace_kind: b.default_workspace_kind || "scratch",
-                project_name: b.project_name || "",
-              };
-            })
-          );
-          setCurrentBoard(r.current || "");
-        }).catch(function () {});
+        if (stop) return;
+        loadBoards().catch(function () {});
       }
       tick();
       var h = setInterval(tick, BOARDS_POLL_MS);
@@ -1364,7 +1414,22 @@ function Page() {
       if (boards.some(function (b) { return b.slug === board; })) return;
       setBoard(ALL_BOARDS);
       storeBoard(ALL_BOARDS);
+      setBoardView("tasks");
     }, [boards, board]);
+
+    // Escape closes the archive-board confirmation (unless the archive call is
+    // already in flight, where a dismiss would hide the outcome).
+    useEffect(function () {
+      if (!archiveBoard) return;
+      function onKey(e) {
+        if (e.key === "Escape" && !archiveBoardBusy) {
+          setArchiveBoard(null);
+          setArchiveBoardError("");
+        }
+      }
+      window.addEventListener("keydown", onKey);
+      return function () { window.removeEventListener("keydown", onKey); };
+    }, [archiveBoard, archiveBoardBusy]);
 
     // Switching boards must not leave the right pane on a task that the left
     // panel no longer lists — take that board's first visible task instead.
@@ -2522,6 +2587,37 @@ function Page() {
       return name ? "@" + name : "не назначен";
     }
 
+    // The model the card will ACTUALLY run on, shown under the executor: the
+    // per-task override when the card has one, otherwise the model of the
+    // assigned profile (the bundled `/profiles` route reads it off the
+    // profile's config.yaml). A profile pinned to a model the route cannot
+    // read, or one that is no longer installed, yields no pair — the line then
+    // says so instead of showing a model nobody assigned.
+    function executorModel(name) {
+      if (!name) return { text: "модель: не назначена", title: "исполнитель не выбран — карточку некому запускать", override: false };
+      if (desc && desc.model && name === (desc.assignee || "")) {
+        return {
+          text: "модель: " + (desc.model_provider ? desc.model_provider + " · " : "") + desc.model,
+          title: "модель переопределена для этой задачи (model_override)",
+          override: true,
+        };
+      }
+      var pair = profileModel(name);
+      if (!pair.model) {
+        return {
+          text: "модель: не известна",
+          title: "профиль @" + name + " не установлен или не называет модель в config.yaml — " +
+            "воркер возьмёт модель из своего окружения",
+          override: false,
+        };
+      }
+      return {
+        text: "модель: " + (pair.provider ? pair.provider + " · " : "") + pair.model,
+        title: "модель профиля @" + name + " (config.yaml); model_override у задачи нет",
+        override: false,
+      };
+    }
+
     function startAssigneeEdit() {
       if (!desc) return;
       setAssigneeDraft(desc.assignee || "");
@@ -2873,14 +2969,35 @@ function Page() {
       setExpandTick(function (n) { return n + 1; });
     }
 
+    // Board labels show the human-readable title only, never the slug. The
+    // board payload names the title `name` (some callers send `title`); a
+    // missing title falls back to a humanized slug, then to a neutral label —
+    // the raw slug itself is never rendered.
+    function boardTitle(b) {
+      if (!b) return "";
+      var raw = String(b.title || b.name || "").trim();
+      return raw || humanizeBoardSlug(b.slug);
+    }
+    function humanizeBoardSlug(slug) {
+      var words = String(slug || "").replace(/[-_]+/g, " ").trim();
+      if (!words) return "Без названия";
+      return words.split(/\s+/).map(function (w) {
+        return w.charAt(0).toUpperCase() + w.slice(1);
+      }).join(" ");
+    }
+
     // --- New task -------------------------------------------------------
     // The board a fresh form would land on if the user just hit Enter: the board
     // the header filter points at, else the route's current board. Shown as a
     // hint only — `draftBoard` starts empty so the board must be chosen.
     function boardHint() {
-      if (board !== ALL_BOARDS && board) return board;
-      if (currentBoard) return currentBoard;
-      return boards.length ? boards[0].slug : "";
+      var slug = (board !== ALL_BOARDS && board) ? board
+        : (currentBoard || (boards.length ? boards[0].slug : ""));
+      if (!slug) return "";
+      for (var i = 0; i < boards.length; i++) {
+        if (boards[i].slug === slug) return boardTitle(boards[i]);
+      }
+      return humanizeBoardSlug(slug);
     }
 
     // Copy a board's workspace defaults into the form. `default_workspace_kind`
@@ -3308,6 +3425,9 @@ function Page() {
           setBoard(boardSlug(created));
           storeBoard(boardSlug(created));
         }
+        // A freshly created card must be visible: leave the board settings
+        // pane (if it was open) and show the task again.
+        setBoardView("tasks");
         setSelected(created.id);
         setPane("log");
         setCreateOpen(false);
@@ -3486,13 +3606,14 @@ function Page() {
 
     // Карточку из панели воркеров открываем там, где она действительно есть:
     // поиск сбрасывается, а доска переключается только если выбранная доска
-    // эту карточку скрывает (в режиме «Все доски» переключать нечего).
+    // эту карточку скрывает (когда доска не выбрана, переключать нечего).
     function openWorkerCard(w) {
       if (board !== ALL_BOARDS && w.board && w.board !== board) {
         setBoard(w.board);
         storeBoard(w.board);
       }
       setQuery("");
+      setBoardView("tasks");
       setSelected(w.task_id);
       setWorkersOpen(false);
     }
@@ -3590,56 +3711,58 @@ function Page() {
     if (sortTick < 0) return null;
     var vt = visibleTasks();
 
-    // Board selector — which board's tasks the left list shows. "Все доски"
-    // keeps the merged view; the choice is remembered between visits.
+    // Board switcher — a horizontal list at the very top of the tab. There is
+    // no "all boards" item: no selected board is the merged view, so clicking
+    // the active board clears the selection and returns to it. The list
+    // scrolls sideways when there are more boards than fit.
     //
-    // The label carries the full "slug — name": a native <select> CLIPS its
-    // text instead of ellipsizing, so a name cut to "hypercube — Hyp…" is
-    // indistinguishable from another board starting with "hypercube". The
-    // control therefore gets room to show it (see .hlv-board-select in
-    // style.css), and the same string goes into `title` for the cases where the
-    // available width is genuinely too small — the user then hovers instead of
-    // guessing which board is selected.
-    var boardLabel = function (b) {
-      return b.name === b.slug ? b.slug : b.slug + " — " + b.name;
-    };
-    var boardSelect = el(
-      "select",
+    // The label is the board's title only (never the "slug — name" pair the
+    // old selector printed); the same string goes into `title`.
+    var boardLabel = boardTitle;
+    var boardList = el(
+      "div",
       {
-        className: "hlv-select hlv-board-select",
-        value: board,
-        title: board === ALL_BOARDS
-          ? "все доски сразу"
-          : "доска задач: " + (function () {
-              for (var i = 0; i < boards.length; i++) {
-                if (boards[i].slug === board) return boardLabel(boards[i]);
-              }
-              return board;
-            })(),
-        "aria-label": "доска задач",
-        onChange: function (e) {
-          var next = e.target.value || ALL_BOARDS;
-          setBoard(next);
-          storeBoard(next);
-        },
+        className: "hlv-board-list",
+        role: "group",
+        "aria-label": board
+          ? "доски, выбрана " + (boards.filter(function (b) {
+              return b.slug === board;
+            }).map(boardTitle)[0] || "выбранная доска")
+          : "доски, ни одна не выбрана",
+        "data-active-board": board,
       },
-      el("option", { value: ALL_BOARDS }, "Все доски"),
       boards.map(function (b) {
+        var active = board === b.slug;
         return el(
-          "option",
-          { key: b.slug, value: b.slug },
+          "button",
+          {
+            key: b.slug,
+            type: "button",
+            className: "hlv-board-tab" + (active ? " active" : ""),
+            "data-board-slug": b.slug,
+            "aria-pressed": active ? "true" : "false",
+            title: active
+              ? boardLabel(b) + " — нажмите, чтобы снять выбор"
+              : "показать задачи доски " + boardLabel(b),
+            onClick: function () {
+              var next = active ? ALL_BOARDS : b.slug;
+              setBoard(next);
+              storeBoard(next);
+              if (!next) setBoardView("tasks");
+              setBoardNote({ kind: "", text: "" });
+            },
+          },
           boardLabel(b)
         );
       })
     );
 
-    // The board select and the "archived" checkbox share one stacked block: the
-    // checkbox sits directly under the board combobox (ТЗ) instead of drifting
-    // to the far right of the toolbar next to the new-task button.
+    // The board row, the "archived" checkbox and (once a board is selected)
+    // the tasks/settings switch share one block at the top.
     var boardBlock = el(
       "div",
       { className: "hlv-board-block" },
-      boardSelect,
+      boardList,
       el(
         "label",
         { className: "hlv-check" },
@@ -3649,7 +3772,49 @@ function Page() {
           onChange: function (e) { setShowArchived(e.target.checked); },
         }),
         " archived"
-      )
+      ),
+      // The view switch only exists for a selected board: without one there
+      // are no board settings to show (the merged task view is the only view).
+      board
+        ? el(
+            "div",
+            {
+              className: "hlv-board-view-switch",
+              role: "group",
+              "aria-label": "вид выбранной доски",
+            },
+            el(
+              "button",
+              {
+                type: "button",
+                className: "hlv-board-view-btn" + (boardView === "tasks" ? " active" : ""),
+                "data-board-view": "tasks",
+                "aria-pressed": boardView === "tasks" ? "true" : "false",
+                title: "обычный вид: список задач и карточка",
+                onClick: function () { setBoardView("tasks"); },
+              },
+              "задачи"
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "hlv-board-view-btn" + (boardView === "settings" ? " active" : ""),
+                "data-board-view": "settings",
+                "aria-pressed": boardView === "settings" ? "true" : "false",
+                title: "настройки выбранной доски",
+                onClick: function () {
+                  setBoardNote({ kind: "", text: "" });
+                  setBoardView("settings");
+                },
+              },
+              "настройки"
+            )
+          )
+        : null,
+      boardNote.text
+        ? el("span", { className: "hlv-board-note " + boardNote.kind }, boardNote.text)
+        : null
     );
 
     // --- Гейтвей -----------------------------------------------------------
@@ -3712,7 +3877,6 @@ function Page() {
     var header = el(
       "div",
       { className: "hlv-header" },
-      boardBlock,
       el("span", { className: "hlv-hints" },
         c.running + " running · " + c.other + " queued · " + c.archived + " archived"),
       workersBadge,
@@ -3772,7 +3936,9 @@ function Page() {
                 ? "по запросу «" + query.trim() + "» ничего не найдено"
                 : board === ALL_BOARDS
                   ? "no tasks"
-                  : "на доске «" + board + "» задач нет")
+                  : "на доске «" + (boards.filter(function (b) {
+                      return b.slug === board;
+                    }).map(boardTitle)[0] || "Без названия") + "» задач нет")
         : vt.map(function (t) {
             var active = t.id === selected;
             var inp = sortInputs(t);
@@ -4072,6 +4238,7 @@ function Page() {
       function segmentDivider(seg) {
         var bits = ["сессия " + (seg.index + 1)];
         if (seg.profile) bits.push(seg.profile);
+        if (seg.model) bits.push("модель: " + seg.model);
         if (seg.at) bits.push(new Date(seg.at * 1000).toLocaleString());
         if (typeof seg.count === "number") bits.push("сообщений: " + seg.count);
         if (seg.error) bits.push("недоступна: " + seg.error);
@@ -4096,6 +4263,22 @@ function Page() {
                 title: "профиль, который работал над этим сообщением: " + m.profile +
                   (m.session_id ? " · сессия " + m.session_id : ""),
               }, m.profile)
+            : null;
+          // Which MODEL the call was made on, when the store says it. The
+          // route takes it from the session row (every turn of a claim runs
+          // on that model) or, for a failed turn, from the row's own record —
+          // `model_source` tells which, and the title says it in words. No
+          // model in the store means no chip: an invented model name would be
+          // worse than the silence.
+          var modelChip = m.model
+            ? el("span", {
+                className: "hlv-transcript-model",
+                title: "модель вызова: " + m.model +
+                  (m.model_provider ? " · " + m.model_provider : "") +
+                  (m.model_source === "call"
+                    ? " (записана в самой строке — так была сделана эта попытка)"
+                    : " (модель сессии)"),
+              }, m.model)
             : null;
           if (multiSegment) {
             var segIdx = typeof m.segment === "number" ? m.segment : 0;
@@ -4160,6 +4343,7 @@ function Page() {
                 el("summary", { className: "hlv-transcript-fold-summary" },
                   el("span", { className: "hlv-transcript-role" }, head),
                   profileChip,
+                  modelChip,
                   m.timestamp
                     ? el("span", { className: "hlv-transcript-time" },
                         new Date(m.timestamp * 1000).toLocaleTimeString())
@@ -4188,11 +4372,14 @@ function Page() {
               "data-segment": String(typeof m.segment === "number" ? m.segment : 0),
               "data-local-id": String(m.local_id != null ? m.local_id : m.id),
               "data-profile": m.profile || "",
+              // The model of the call, machine-readable for the browser stand.
+              "data-model": m.model || "",
             },
             isAgentStep
               ? el("div", { className: "hlv-transcript-head" },
                   el("span", { className: "hlv-transcript-role" }, head),
                   profileChip,
+                  modelChip,
                   m.timestamp
                     ? el("span", { className: "hlv-transcript-time" },
                         new Date(m.timestamp * 1000).toLocaleTimeString())
@@ -4698,6 +4885,11 @@ function Page() {
           "править заголовок задачи"
         )
       );
+      // The model the card runs on, shown under the executor. While the
+      // combobox is open it follows the DRAFT profile, so picking another
+      // executor immediately shows what that profile would run — the saved
+      // card is untouched until the pencil's check is pressed.
+      var execModel = executorModel(assigneeEdit ? assigneeDraft : desc.assignee);
       mainView = el(
         "div",
         // `hlv-card`, not `hlv-main`: the layout wrapper owns `.hlv-main`, and
@@ -4805,6 +4997,14 @@ function Page() {
             cancelAssigneeEdit,
             "править исполнителя"
           ),
+          // Under the executor, on its own line: which model the card will
+          // run on. The model belongs to the profile (or to the task's
+          // override), and until now it was visible only in the create form —
+          // the reader of a live card had to guess it.
+          el("span", {
+            className: "hlv-assignee-model" + (execModel.override ? " hlv-assignee-model-override" : ""),
+            title: execModel.title,
+          }, execModel.text),
           el("span", { className: "hlv-field-hint" },
             "профиль Hermes, который возьмёт задачу из очереди; без исполнителя карточка не уходит в работу")
         ),
@@ -5081,12 +5281,283 @@ function Page() {
             return el(
               "option",
               { key: b.slug, value: b.slug },
-              b.name === b.slug ? b.slug : b.slug + " — " + b.name
+              boardTitle(b)
             );
           })
         );
 
-        // --- New-task dialog --------------------------------------------------
+    // --- Board settings view and archive confirmation ----------------------
+    // The selected board's own metadata (from the bundled `/boards`) is shown
+    // read-only in a pane of its own; the tasks/settings switch above decides
+    // which pane replaces the usual task list + card view. Archiving is a
+    // two-step action: the settings button only opens the confirmation modal,
+    // and the DELETE route is called from the modal's confirm button.
+    var selectedBoard = null;
+    if (board) {
+      for (var sbi = 0; sbi < boards.length; sbi++) {
+        if (boards[sbi].slug === board) { selectedBoard = boards[sbi]; break; }
+      }
+    }
+
+    function boardSettingRow(key, label, value, opts) {
+      opts = opts || {};
+      var text = value == null ? "" : String(value);
+      return el(
+        "div",
+        { className: "hlv-board-setting", "data-board-setting": key },
+        el("span", { className: "hlv-board-setting-label" }, label),
+        el(
+          "span",
+          {
+            className: "hlv-board-setting-value" +
+              (opts.mono ? " hlv-board-setting-mono" : ""),
+          },
+          text.length ? text : "—"
+        )
+      );
+    }
+
+    var boardSettingsView = null;
+    if (boardView === "settings" && selectedBoard) {
+      var sbCounts = selectedBoard.counts || {};
+      var sbOrder = [
+        "running", "scheduled", "ready", "blocked", "review",
+        "triage", "todo", "done", "archived",
+      ];
+      var sbBits = [];
+      sbOrder.forEach(function (st) {
+        if (sbCounts[st]) sbBits.push(st + ": " + sbCounts[st]);
+      });
+      Object.keys(sbCounts).forEach(function (st) {
+        if (sbOrder.indexOf(st) === -1 && sbCounts[st]) {
+          sbBits.push(st + ": " + sbCounts[st]);
+        }
+      });
+      var sbCanArchive = selectedBoard.slug !== "default" && !selectedBoard.archived;
+      var sbArchiveHint = selectedBoard.slug === "default"
+        ? "Доску default архивировать нельзя — это встроенная доска ядра."
+        : selectedBoard.archived
+          ? "Доска уже в архиве."
+          : "Перед архивацией появится подтверждение. Задачи и файлы доски сохранятся.";
+      boardSettingsView = el(
+        "div",
+        {
+          className: "hlv-board-settings",
+          "data-board-settings": selectedBoard.slug,
+        },
+        el(
+          "div",
+          { className: "hlv-board-settings-head" },
+          el(
+            "div",
+            { className: "hlv-board-settings-title" },
+            (selectedBoard.icon ? selectedBoard.icon + " " : "") + boardTitle(selectedBoard)
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "hlv-btn",
+              "data-board-settings-back": "1",
+              title: "вернуться к списку задач и карточке",
+              onClick: function () { setBoardView("tasks"); },
+            },
+            "← к задачам"
+          )
+        ),
+        el(
+          "div",
+          { className: "hlv-board-settings-grid" },
+          boardSettingRow("name", "Название", selectedBoard.name || boardTitle(selectedBoard)),
+          boardSettingRow("slug", "Слаг", selectedBoard.slug, { mono: true }),
+          boardSettingRow("description", "Описание", selectedBoard.description),
+          boardSettingRow("project", "Проект", selectedBoard.project_name
+            ? selectedBoard.project_name +
+              (selectedBoard.project_id ? " (" + selectedBoard.project_id + ")" : "")
+            : ""),
+          boardSettingRow("workdir", "Рабочая папка", selectedBoard.default_workdir, { mono: true }),
+          boardSettingRow("workspace_kind", "Воркспейс по умолчанию", selectedBoard.default_workspace_kind),
+          boardSettingRow("icon", "Иконка", selectedBoard.icon),
+          boardSettingRow("color", "Цвет", selectedBoard.color, { mono: true }),
+          boardSettingRow("created", "Создана", fmtDateTimeFull(selectedBoard.created_at)),
+          boardSettingRow("current", "Текущая доска ядра", selectedBoard.is_current ? "да" : "нет"),
+          boardSettingRow("total", "Задач (без архива)", String(selectedBoard.total)),
+          boardSettingRow("counts", "Задачи по статусам",
+            sbBits.length ? sbBits.join(" · ") : "нет задач"),
+          boardSettingRow("db_path", "База данных", selectedBoard.db_path, { mono: true }),
+          boardSettingRow("archived", "В архиве", selectedBoard.archived ? "да" : "нет")
+        ),
+        el(
+          "div",
+          { className: "hlv-board-settings-actions" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "hlv-btn hlv-btn-danger hlv-board-archive",
+              disabled: !sbCanArchive || archiveBoardBusy,
+              title: selectedBoard.slug === "default"
+                ? "доску default архивировать нельзя"
+                : selectedBoard.archived
+                  ? "доска уже в архиве"
+                  : "отправить доску в архив (с подтверждением)",
+              "data-board-archive": selectedBoard.slug,
+              onClick: function () {
+                setArchiveBoardError("");
+                setArchiveBoard(selectedBoard.slug);
+              },
+            },
+            "Отправить в архив"
+          ),
+          el("span", { className: "hlv-modal-hint" }, sbArchiveHint)
+        )
+      );
+    }
+
+    var archiveTarget = null;
+    if (archiveBoard) {
+      for (var abi = 0; abi < boards.length; abi++) {
+        if (boards[abi].slug === archiveBoard) { archiveTarget = boards[abi]; break; }
+      }
+      if (!archiveTarget && selectedBoard && selectedBoard.slug === archiveBoard) {
+        archiveTarget = selectedBoard;
+      }
+    }
+
+    function closeArchiveBoard() {
+      if (archiveBoardBusy) return;
+      setArchiveBoard(null);
+      setArchiveBoardError("");
+    }
+
+    function confirmArchiveBoard() {
+      if (!archiveTarget || archiveBoardBusy) return;
+      var slug = archiveTarget.slug;
+      var title = boardTitle(archiveTarget);
+      setArchiveBoardBusy(true);
+      setArchiveBoardError("");
+      fetchJSON(KANBAN_API + "/boards/" + encodeURIComponent(slug), {
+        method: "DELETE",
+      }).then(function (r) {
+        setArchiveBoardBusy(false);
+        if (!r || r.__error || r.detail || (r.result && r.result.action !== "archived")) {
+          setArchiveBoardError(
+            (r && (r.detail || r.__error || r.error)) ||
+            "не удалось архивировать доску"
+          );
+          return;
+        }
+        setArchiveBoard(null);
+        // The board is gone from the list now: drop its cards immediately,
+        // clear a selection/picks that pointed at it, restore the merged task
+        // view and refresh the board tabs from the server without waiting for
+        // the 15 s poll.
+        var sel = selectedRef.current;
+        if (sel) {
+          for (var ti = 0; ti < tasksRef.current.length; ti++) {
+            if (tasksRef.current[ti].id === sel &&
+                boardSlug(tasksRef.current[ti]) === slug) {
+              setSelected(null);
+              break;
+            }
+          }
+        }
+        setTasks(function (prev) {
+          return prev.filter(function (t) { return boardSlug(t) !== slug; });
+        });
+        setPicked(function (prev) {
+          var next = {};
+          for (var k in prev) {
+            if (Object.prototype.hasOwnProperty.call(prev, k) &&
+                k.indexOf(slug + "/") !== 0) {
+              next[k] = prev[k];
+            }
+          }
+          return next;
+        });
+        if (boardRef.current === slug) {
+          setBoard(ALL_BOARDS);
+          storeBoard(ALL_BOARDS);
+        }
+        setBoardView("tasks");
+        setBoardNote({ kind: "ok", text: "доска «" + title + "» в архиве" });
+        setTimeout(function () {
+          setBoardNote(function (n) {
+            return n.kind === "ok" ? { kind: "", text: "" } : n;
+          });
+        }, 4000);
+        loadBoards().catch(function () {});
+      }).catch(function (e) {
+        setArchiveBoardBusy(false);
+        setArchiveBoardError(String((e && e.message) || e));
+      });
+    }
+
+    var archiveBoardDialog = (!archiveBoard || !archiveTarget) ? null : el(
+      "div",
+      {
+        className: "hlv-modal-backdrop hlv-board-archive-backdrop",
+        onClick: function (e) {
+          if (e.target === e.currentTarget) closeArchiveBoard();
+        },
+      },
+      el(
+        "div",
+        {
+          className: "hlv-modal hlv-board-archive-modal",
+          role: "dialog",
+          "aria-modal": "true",
+          "aria-label": "Подтверждение архивации доски",
+          "data-archive-board": archiveTarget.slug,
+        },
+        el("div", { className: "hlv-modal-title" }, "Отправить доску в архив?"),
+        el(
+          "div",
+          { className: "hlv-modal-hint" },
+          "Доска «" + boardTitle(archiveTarget) + "» будет перемещена в архив. " +
+            "Задачи и файлы сохранятся, но доска пропадёт из списка."
+        ),
+        archiveBoardError
+          ? el(
+              "div",
+              {
+                className: "hlv-modal-hint hlv-board-archive-error",
+                "data-board-archive-error": "1",
+              },
+              archiveBoardError
+            )
+          : null,
+        el(
+          "div",
+          { className: "hlv-modal-row" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "hlv-btn",
+              disabled: archiveBoardBusy,
+              autoFocus: true,
+              "data-board-archive-cancel": "1",
+              onClick: closeArchiveBoard,
+            },
+            "Отмена"
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "hlv-btn hlv-btn-danger",
+              disabled: archiveBoardBusy,
+              "data-board-archive-confirm": "1",
+              onClick: confirmArchiveBoard,
+            },
+            archiveBoardBusy ? "архивирую…" : "В архив"
+          )
+        )
+      )
+    );
+
+    // --- New-task dialog --------------------------------------------------
     var createDialog = !createOpen ? null : el(
       "div",
       {
@@ -5994,13 +6465,31 @@ function Page() {
       pickBar
     );
 
+    // The settings pane replaces the whole task view (header + list + card),
+    // not just the right side: the switch is "current view" vs "board
+    // settings", and the board row stays on top in both so another board can
+    // be picked without leaving the settings pane first.
+    if (boardSettingsView) {
+      return el(
+        "div",
+        { className: "hlv-root hlv-root-settings" },
+        boardBlock,
+        boardSettingsView,
+        createDialog,
+        workersDialog,
+        archiveBoardDialog
+      );
+    }
+
     return el(
       "div",
       { className: "hlv-root" },
+      boardBlock,
       header,
       el("div", { className: "hlv-main" }, leftColumn, rightPane),
       createDialog,
-      workersDialog
+      workersDialog,
+      archiveBoardDialog
     );
   }
 

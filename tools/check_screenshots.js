@@ -37,7 +37,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await page.waitForSelector(".hlv-row", { timeout: 30000 });
   await sleep(3500);
 
-  await page.selectOption(".hlv-board-block select", BOARD);
+  await page.click('.hlv-board-tab[data-board-slug="' + BOARD + '"]');
   await sleep(3000);
 
   const row = await page.$('.hlv-row[data-task-id]:has-text("не течёт памятью")');
@@ -54,7 +54,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     // not one element per line.
     logText: ((document.querySelector(".hlv-log-pre") || {}).textContent) || "",
     bytes: (document.querySelector(".hlv-bytes") || {}).textContent || "",
-    board: document.querySelector(".hlv-board-block select").value,
+    board: (() => {
+      const tab = document.querySelector(".hlv-board-tab.active");
+      return tab ? tab.getAttribute("data-board-slug") : "";
+    })(),
   }));
   s.logLines = s.logText.split("\n").filter((l) => l.length).length;
   check("panel: список отрисовал демо-карточки", s.rows >= 10, s.rows + " строк");

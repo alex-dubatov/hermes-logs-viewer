@@ -53,18 +53,51 @@
   border-color: var(--color-ring, var(--color-success));
 }
 
-/* The board selector must show its WHOLE label. A native <select> clips text
-   instead of ellipsizing it, so the inherited 180px cap silently cut
-   "hlv-mem — Bench (memory)" and "hypercube — Hyper-Cube" mid-word, leaving
-   the closed control reading as "hypercube — Hyp…" — indistinguishable from a
-   different board, with nothing to tell the user so. The control sizes to its
-   widest option (that is a native select's default) and only yields when the
-   header itself runs out of room; the full label is in `title` for that case.
-   `min-width: 0` keeps it shrinkable inside the wrapping header flex row. */
-.hlv-board-select {
-  width: auto;
-  max-width: 100%;
+/* Board switcher at the top of the tab: a horizontal row of board buttons
+   that scrolls sideways instead of wrapping or clipping. No "all boards"
+   entry — an unpressed row is the merged view (no board selected). */
+.hlv-board-list {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: thin;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 4px;
+}
+
+.hlv-board-tab {
+  flex: 0 0 auto;
+  font: inherit;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-muted-foreground);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hlv-board-tab:hover {
+  color: var(--color-card-foreground, var(--foreground));
+  border-color: var(--color-border);
+}
+
+.hlv-board-tab.active,
+.hlv-board-tab[aria-pressed="true"] {
+  color: var(--color-card-foreground, var(--foreground));
+  border-color: var(--color-border);
+  border-bottom-color: var(--color-ring, var(--color-success, var(--color-border)));
+  background: var(--color-accent, var(--color-muted));
+  font-weight: 600;
 }
 
 .hlv-check {
@@ -828,14 +861,30 @@
    in one list: the chip repeats the name on every row (a row read in the
    middle of the list is still signed), the divider marks the handoff, and the
    header summarises the chain. */
+/* The profile chip: no rounding — the dashboard's style is square, and the
+   stand fails on any non-zero border-radius. */
 .hlv-transcript-profile {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 0.66rem;
   color: var(--color-muted-foreground);
   border: 1px solid var(--color-border);
-  border-radius: 999px;
+  border-radius: 0;
   padding: 0 6px;
   white-space: nowrap;
+}
+
+/* The model a step ran on, from the store (session row, or the row's own
+   record for a failed turn). Plain muted text, not a second chip: the
+   profile owns the box, the model is the annotation under it. */
+.hlv-transcript-model {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.66rem;
+  color: var(--color-muted-foreground);
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 320px;
 }
 
 .hlv-transcript-seg {
@@ -1542,13 +1591,171 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* Header: board select with the "archived" checkbox stacked under it  */
+/* Header: horizontal board list with the "archived" checkbox beside it */
 /* ------------------------------------------------------------------ */
 .hlv-board-block {
   display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+/* Tasks / board-settings switch, shown only while a board is selected. */
+.hlv-board-view-switch {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--color-border);
+}
+
+.hlv-board-view-btn {
+  appearance: none;
+  background: transparent;
+  color: var(--color-muted-foreground);
+  border: 0;
+  border-radius: 0;
+  font: inherit;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hlv-board-view-btn + .hlv-board-view-btn {
+  border-left: 1px solid var(--color-border);
+}
+
+.hlv-board-view-btn:hover {
+  color: var(--color-card-foreground, var(--foreground));
+}
+
+.hlv-board-view-btn.active,
+.hlv-board-view-btn[aria-pressed="true"] {
+  background: var(--color-accent, var(--color-muted));
+  color: var(--color-card-foreground, var(--foreground));
+  font-weight: 600;
+}
+
+.hlv-board-note {
+  flex: 0 0 auto;
+  font-size: 0.72rem;
+  color: var(--color-muted-foreground);
+}
+
+.hlv-board-note.ok {
+  color: var(--color-success);
+}
+
+.hlv-board-note.err {
+  color: var(--color-destructive, #d14a4a);
+}
+
+/* Read-only board settings pane (replaces the task view for one board). */
+.hlv-board-settings {
+  display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 4px 16px;
+}
+
+.hlv-board-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 8px;
+}
+
+.hlv-board-settings-title {
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.hlv-board-settings-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-width: 920px;
+}
+
+.hlv-board-setting {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 0.8rem;
+}
+
+.hlv-board-setting-label {
+  flex: 0 0 190px;
+  color: var(--color-muted-foreground);
+  font-size: 0.72rem;
+}
+
+.hlv-board-setting-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.hlv-board-setting-mono {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.75rem;
+}
+
+.hlv-board-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  border-top: 1px solid var(--color-border);
+  padding-top: 10px;
+}
+
+.hlv-btn-danger {
+  color: var(--color-destructive, #d14a4a);
+  border-color: var(--color-destructive, #d14a4a);
+}
+
+.hlv-btn-danger:hover {
+  background: var(--color-destructive, #d14a4a);
+  color: var(--background, #fff);
+  border-color: var(--color-destructive, #d14a4a);
+}
+
+.hlv-board-archive-modal {
+  max-width: 460px;
+}
+
+.hlv-board-archive-error {
+  color: var(--color-destructive, #d14a4a);
+}
+
+@media (max-width: 720px) {
+  .hlv-board-block {
+    flex-wrap: wrap;
+  }
+
+  .hlv-board-list {
+    flex-basis: 100%;
+  }
+
+  .hlv-board-setting {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .hlv-board-setting-label {
+    flex: none;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1776,6 +1983,26 @@
   width: 280px;
   max-width: 100%;
   flex: 0 1 280px;
+}
+
+/* The model the card runs on, directly under the executor. `flex-basis:
+   100%` is what puts it on its OWN line: without it the line would squeeze
+   between the combobox and the hint, and "under the executor" is the point.
+   The left offset is the label column (92px) plus the row gap (8px), so the
+   text starts under the profile name, not under the label. */
+.hlv-assignee-model {
+  flex: 1 1 100%;
+  margin-left: 100px;
+  min-width: 0;
+  font-size: 0.72rem;
+  color: var(--color-muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+/* A per-task override is not the profile's model, and the reader must see
+   that at a glance — the same distinction the meta line makes. */
+.hlv-assignee-model-override {
+  color: var(--color-card-foreground, var(--foreground));
 }
 
 /* The status buttons wrap as a group; `flex-basis` is what makes them break

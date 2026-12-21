@@ -50,31 +50,37 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await sleep(2000);
 
   const report = await page.evaluate(() => {
-    const sel = document.querySelector(".hlv-board-block select");
-    const cs = getComputedStyle(sel);
-    // Self-calibrating: an unconstrained twin, which the browser sizes to its
-    // widest option. Hardcoding the arrow width guessed wrong before.
-    const ref = document.createElement("select");
-    for (const o of sel.options) ref.appendChild(o.cloneNode(true));
-    ref.style.cssText = "position:absolute;left:-9999px;top:0;width:auto;max-width:none;" +
-      "font:" + cs.font + ";padding:" + cs.padding + ";border:0;";
-    document.body.appendChild(ref);
-    const refW = Math.ceil(ref.getBoundingClientRect().width);
-    ref.remove();
-    const got = Math.ceil(sel.getBoundingClientRect().width);
+    const list = document.querySelector(".hlv-board-list");
+    const tabs = Array.from(document.querySelectorAll(".hlv-board-tab"));
     const canvas = document.createElement("canvas").getContext("2d");
-    canvas.font = cs.font;
-    const rows = Array.from(sel.options).map((o) => {
-      const w = Math.ceil(canvas.measureText(o.textContent).width);
-      return { value: o.value, text: o.textContent, textWidth: w };
+    const rows = tabs.map((t) => {
+      const cs = getComputedStyle(t);
+      canvas.font = cs.font;
+      const r = t.getBoundingClientRect();
+      return {
+        slug: t.getAttribute("data-board-slug"),
+        text: t.textContent,
+        textWidth: Math.ceil(canvas.measureText(t.textContent).width),
+        boxWidth: Math.ceil(r.width),
+        clippedBy: Math.max(0, Math.ceil(t.scrollWidth - t.clientWidth)),
+        title: t.title,
+      };
     });
-    rows.sort((a, b) => b.textWidth - a.textWidth);
-    return { clientWidth: sel.clientWidth, got, refW, clippedBy: refW - got, rows };
+    return {
+      listPresent: !!list,
+      listDisplay: list ? getComputedStyle(list).display : "",
+      listFlexDirection: list ? getComputedStyle(list).flexDirection : "",
+      listOverflowX: list ? getComputedStyle(list).overflowX : "",
+      tabs: rows.length,
+      clipped: rows.filter((r) => r.clippedBy > 0).map((r) => r.text),
+      missingTitle: rows.filter((r) => !r.title).map((r) => r.text),
+      rows,
+    };
   });
   console.log(JSON.stringify(report, null, 2));
-  console.log("\n" + (report.clippedBy > 0
-    ? "ОБРЕЗАНО на " + report.clippedBy + "px («" + report.rows[0].text + "»)"
-    : "ОБРЕЗАНИЯ НЕТ: " + report.got + "px, нужно " + report.refW + "px"));
+  console.log("\n" + (report.clipped.length
+    ? "ОБРЕЗАНО: " + report.clipped.join(", ")
+    : "ОБРЕЗАНИЯ НЕТ: все " + report.tabs + " вкладок показывают подпись целиком"));
   await browser.close();
 })().catch((e) => {
   console.error("HARNESS ERROR:", e && e.stack ? e.stack : e);

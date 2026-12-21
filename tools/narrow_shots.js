@@ -58,7 +58,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await page.waitForSelector(".hlv-row", { timeout: 30000 });
   await sleep(3500);
   // Fake data only — no real task title ever reaches a README image.
-  await page.selectOption(".hlv-board-block select", BOARD);
+  await page.click('.hlv-board-tab[data-board-slug="' + BOARD + '"]');
   await sleep(3500);
 
   const shot = async (name) => {

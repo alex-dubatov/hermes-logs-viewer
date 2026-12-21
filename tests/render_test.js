@@ -25,6 +25,7 @@
  */
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 const http = require("http");
 const ROOT = process.env.HERMES_ROOT || "/home/alexander/.hermes/hermes-agent";
 const { JSDOM, VirtualConsole } = require(path.join(ROOT, "node_modules/jsdom"));
@@ -441,48 +442,384 @@ const TEST_ASSIGNEE = "default";
   const rows = $$(".hlv-row");
   check("список задач отрисовался", rows.length > 0, rows.length + " строк");
 
-  // --- 2. archived checkbox sits under the board select ----------------
+  // --- 2. archived checkbox sits beside the horizontal board list ------ 
   const boardBlock = $(".hlv-board-block");
-  check("archived-чекбокс в блоке с селектором досок", !!boardBlock);
+  check("блок досок есть", !!boardBlock);
   if (boardBlock) {
     const cb = boardBlock.querySelector('input[type="checkbox"]');
+    const boardList = boardBlock.querySelector(".hlv-board-list");
+    const tabs = boardBlock.querySelectorAll(".hlv-board-tab");
     const sel = boardBlock.querySelector("select");
     check("чекбокс archived внутри блока досок", !!cb);
-    check("селектор досок в том же блоке", !!sel);
-    // The checkbox must come AFTER the select in document order (under it).
-    if (cb && sel) {
+    check("горизонтальный список досок на месте", !!boardList);
+    check("селектор досок — не комбобокс", !sel);
+    check("доски — кнопки-вкладки", tabs.length > 0, tabs.length + " досок");
+    check(
+      "каждая доска — кнопка с data-board-slug",
+      Array.from(tabs).every((t) => t.tagName === "BUTTON" &&
+        !!t.getAttribute("data-board-slug") && !!t.getAttribute("title")),
+      "кнопки с полным именем в подсказке"
+    );
+    check(
+      "в списке досок нет варианта «Все доски»",
+      (boardList ? boardList.textContent : "").indexOf("Все доски") === -1,
+      boardList ? boardList.textContent.slice(0, 120) : "нет списка"
+    );
+    check(
+      "подпись вкладки — только название доски, без slug",
+      Array.from(tabs).every((t) => {
+        const txt = (t.textContent || "").trim();
+        const slug = t.getAttribute("data-board-slug") || "";
+        return !!txt && txt !== slug && txt.indexOf(slug + " — ") !== 0;
+      }),
+      Array.from(tabs).slice(0, 6).map((t) =>
+        t.getAttribute("data-board-slug") + " → " + (t.textContent || "").trim()).join(" | ")
+    );
+    check(
+      "в подсказке вкладки нет slug",
+      Array.from(tabs).every((t) => {
+        const slug = t.getAttribute("data-board-slug") || "";
+        const tip = t.getAttribute("title") || "";
+        return tip.indexOf(slug + " — ") === -1;
+      }),
+      tabs.length ? tabs[0].getAttribute("title") : "нет вкладок"
+    );
+    check(
+      "по умолчанию ни одна доска не выбрана (no-board state)",
+      boardBlock.querySelectorAll('.hlv-board-tab[aria-pressed="true"]').length === 0 &&
+        (boardList ? boardList.getAttribute("data-active-board") : null) === ""
+    );
+    // The checkbox must come AFTER the list in document order (to its right).
+    if (cb && boardList) {
       check(
-        "чекбокс archived расположен под селектором досок",
-        !!(sel.compareDocumentPosition(cb) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING),
-        JSON.stringify({ selText: sel.value })
+        "чекбокс archived расположен после списка досок",
+        !!(boardList.compareDocumentPosition(cb) &
+          dom.window.Node.DOCUMENT_POSITION_FOLLOWING),
+        JSON.stringify({ tabs: tabs.length })
       );
     }
     check(
       "в шапке не осталось отдельной копии чекбокса",
-      $$(".hlv-header input[type=checkbox]").length === 1
+      $$(".hlv-header input[type=checkbox]").length === 0,
+      $$(".hlv-header input[type=checkbox]").length + " чекбоксов в шапке"
     );
-    // The label must FIT. A native <select> clips instead of ellipsizing, so a
-    // cap that is a few pixels short silently turns "hypercube — Hyper-Cube"
-    // into "hypercube — Hyp…" — the reported "переключатель досок поломался".
-    // jsdom lays nothing out, so the cap itself is asserted here and the real
-    // rendered fit is measured by tools/board_label_fit.js in a real browser.
     const cssText = fs.readFileSync(
       path.join(path.dirname(PLUGIN), "style.css"), "utf8");
     check(
-      "у селектора досок свой класс (снимает общий max-width: 180px)",
-      !!boardBlock.querySelector("select.hlv-board-select"),
-      "hlv-board-select"
+      "список досок — горизонтальный скроллер (CSS)",
+      /\.hlv-board-list\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*row[^}]*overflow-x:\s*auto[^}]*overflow-y:\s*hidden/.test(cssText),
+      "display: flex; flex-direction: row; overflow-x: auto; overflow-y: hidden"
     );
     check(
-      "в CSS селектор досок не ограничен 180px",
-      /\.hlv-board-select\s*\{[^}]*max-width:\s*100%/.test(cssText),
-      "width: auto; max-width: 100%"
+      "активная доска выделена в CSS",
+      /\.hlv-board-tab\.active[\s\S]*?\{[^}]*border-bottom-color:/.test(cssText),
+      ".hlv-board-tab.active"
     );
     check(
-      "полное имя доски есть в подсказке селектора",
-      !!boardBlock.querySelector("select").getAttribute("title"),
-      boardBlock.querySelector("select").getAttribute("title")
+      "полное имя доски есть в подсказке вкладки",
+      !!tabs.length && !!tabs[0].getAttribute("title"),
+      tabs.length ? tabs[0].getAttribute("title") : "нет вкладок"
     );
+  }
+
+  // --- 2-bis. board settings switch, settings pane and archive modal ----
+  // The settings pane is reached only for a selected board; the archive action
+  // is two-step (settings button -> modal -> confirm) and is verified against a
+  // throwaway board so the real boards are never touched. The throwaway board
+  // is archived through the real UI and then its tombstone and archived folder
+  // are removed so a failed run leaves no debris.
+  {
+    const boards0 = await fetchJSON("/api/plugins/kanban/boards");
+    const allBoards = (boards0 && boards0.boards) || [];
+    const realBoard =
+      allBoards.find((b) => b.slug !== "default" && b.total > 0) ||
+      allBoards.find((b) => b.slug !== "default");
+    const defaultBoard = allBoards.find((b) => b.slug === "default");
+
+    check("для проверки настроек есть выбранная доска", !!realBoard,
+      realBoard ? realBoard.slug : "нет досок");
+    if (realBoard) {
+      const realTab = doc.querySelector(
+        '.hlv-board-tab[data-board-slug="' + realBoard.slug + '"]');
+      check("вкладка выбранной доски есть в списке", !!realTab);
+      if (realTab) {
+        click(realTab);
+        await sleep(600);
+        const viewSwitch = $(".hlv-board-view-switch");
+        const toTasks = $('.hlv-board-view-btn[data-board-view="tasks"]');
+        const toSettings = $('.hlv-board-view-btn[data-board-view="settings"]');
+        check("у выбранной доски есть переключатель видов", !!viewSwitch &&
+          !!toTasks && !!toSettings,
+          viewSwitch ? "задачи | настройки" : "нет переключателя");
+        check("в обычном виде активна вкладка «задачи»",
+          !!toTasks && toTasks.getAttribute("aria-pressed") === "true");
+        check("до переключения показан обычный вид (список + карточка)",
+          !!$(".hlv-main") && !$(".hlv-board-settings"));
+
+        if (toSettings) {
+          click(toSettings);
+          await sleep(450);
+          const panel = $(".hlv-board-settings");
+          check("переключатель открывает панель настроек доски", !!panel &&
+            panel.getAttribute("data-board-settings") === realBoard.slug,
+            panel ? panel.getAttribute("data-board-settings") : "панели нет");
+          check("в виде настроек текущий вид заменён, а не сломан",
+            !$(".hlv-main") && !$(".hlv-left"));
+          check("вкладка «настройки» отмечена активной",
+            ($('.hlv-board-view-btn[data-board-view="settings"]') || {})
+              .getAttribute &&
+            $('.hlv-board-view-btn[data-board-view="settings"]')
+              .getAttribute("aria-pressed") === "true");
+          const settingText = (key) => {
+            const row = doc.querySelector('[data-board-setting="' + key + '"]');
+            return row ? (row.textContent || "") : "";
+          };
+          check("в настройках видно название доски",
+            settingText("name").indexOf(realBoard.name || realBoard.slug) !== -1,
+            settingText("name"));
+          check("в настройках виден slug доски",
+            settingText("slug").indexOf(realBoard.slug) !== -1, settingText("slug"));
+          check("в настройках видно описание доски",
+            realBoard.description
+              ? settingText("description").indexOf(realBoard.description) !== -1
+              : settingText("description").indexOf("—") !== -1,
+            settingText("description").slice(0, 80));
+          check("в настройках видна рабочая папка",
+            realBoard.default_workdir
+              ? settingText("workdir").indexOf(realBoard.default_workdir) !== -1
+              : settingText("workdir").indexOf("—") !== -1,
+            settingText("workdir").slice(0, 80));
+          check("в настройках виден тип воркспейса по умолчанию",
+            settingText("workspace_kind").indexOf(
+              realBoard.default_workspace_kind || "scratch") !== -1,
+            settingText("workspace_kind"));
+          check("в настройках видны счётчики задач",
+            settingText("total").indexOf(String(realBoard.total)) !== -1,
+            settingText("total"));
+          check("в настройках виден путь к базе доски",
+            !realBoard.db_path || settingText("db_path").indexOf(realBoard.db_path) !== -1,
+            settingText("db_path"));
+          const archBtn = $('.hlv-board-archive[data-board-archive="' + realBoard.slug + '"]');
+          check("в настройках есть кнопка архивации", !!archBtn);
+          if (realBoard.slug !== "default") {
+            check("кнопка архивации доступна для обычной доски",
+              !!archBtn && !archBtn.disabled);
+          }
+
+          if (toTasks) {
+            click($('.hlv-board-view-btn[data-board-view="tasks"]'));
+            await sleep(600);
+            check("возврат к задачам восстанавливает обычный вид",
+              !!$(".hlv-main") && !!$(".hlv-left") && !$(".hlv-board-settings") &&
+              $$(".hlv-row").length > 0,
+              $$(".hlv-row").length + " строк");
+            check("выбранная доска осталась выбранной после возврата",
+              ($('.hlv-board-tab[aria-pressed="true"]') || {})
+                .getAttribute &&
+              $('.hlv-board-tab[aria-pressed="true"]')
+                .getAttribute("data-board-slug") === realBoard.slug);
+          }
+        }
+      }
+
+      // Clear the real board so the throwaway board starts from a clean state.
+      const activeTab = $(".hlv-board-tab.active");
+      if (activeTab) {
+        click(activeTab);
+        await sleep(500);
+      }
+    }
+
+    // The built-in default board cannot be archived: its button is disabled.
+    if (defaultBoard) {
+      const defTab = doc.querySelector('.hlv-board-tab[data-board-slug="default"]');
+      if (defTab) {
+        click(defTab);
+        await sleep(500);
+        const defSettings = $('.hlv-board-view-btn[data-board-view="settings"]');
+        if (defSettings) {
+          click(defSettings);
+          await sleep(350);
+          const defArch = $('.hlv-board-archive[data-board-archive="default"]');
+          check("у встроенной доски default архивация запрещена",
+            !!defArch && defArch.disabled,
+            defArch ? "disabled=" + defArch.disabled : "кнопки нет");
+          const back = $('.hlv-board-view-btn[data-board-view="tasks"]');
+          if (back) { click(back); await sleep(350); }
+        }
+        const activeDef = $(".hlv-board-tab.active");
+        if (activeDef) { click(activeDef); await sleep(450); }
+      }
+    }
+
+    // Throwaway board: create, wait for its tab (boards poll), open settings,
+    // archive through the confirmation modal, verify the UI and server state,
+    // then remove the tombstone and the archived copy from disk.
+    const slug = "hlv-arch-" + Date.now();
+    const boardName = "HLV Archive Test " + Date.now();
+    const boardDesc = "временная доска стенда для проверки настроек и архива " + Date.now();
+    const KANBAN_BOARDS = path.join(os.homedir(), ".hermes", "kanban", "boards");
+    let madeBoard = null;
+    try {
+      const created = await fetchJSON("/api/plugins/kanban/boards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          slug,
+          name: boardName,
+          description: boardDesc,
+          icon: "🗃",
+          color: "#4a90d9",
+          switch: false,
+        }),
+      });
+      madeBoard = created && created.board ? created.board : null;
+      check("одноразовая доска создана на бэкенде", !!madeBoard,
+        madeBoard ? madeBoard.slug : JSON.stringify(created).slice(0, 120));
+
+      let tempTab = null;
+      for (let i = 0; i < 40 && !tempTab; i++) {
+        await sleep(500);
+        tempTab = doc.querySelector(
+          '.hlv-board-tab[data-board-slug="' + slug + '"]');
+      }
+      check("временная доска появилась в списке вкладок", !!tempTab);
+      if (tempTab) {
+        click(tempTab);
+        await sleep(550);
+        const tempSettingsBtn = $('.hlv-board-view-btn[data-board-view="settings"]');
+        check("у временной доски есть переключатель настроек", !!tempSettingsBtn);
+        if (tempSettingsBtn) {
+          click(tempSettingsBtn);
+          await sleep(400);
+          const tempPanel = $('.hlv-board-settings[data-board-settings="' + slug + '"]');
+          check("настройки временной доски открылись", !!tempPanel);
+          const tempSettingText = (key) => {
+            const row = doc.querySelector('[data-board-setting="' + key + '"]');
+            return row ? (row.textContent || "") : "";
+          };
+          check("настройки показывают имя временной доски",
+            tempSettingText("name").indexOf(boardName) !== -1,
+            tempSettingText("name"));
+          check("настройки показывают описание временной доски",
+            tempSettingText("description").indexOf(boardDesc) !== -1,
+            tempSettingText("description").slice(0, 80));
+          check("настройки показывают иконку и цвет временной доски",
+            tempSettingText("icon").indexOf("🗃") !== -1 &&
+            tempSettingText("color").indexOf("#4a90d9") !== -1);
+
+          const archBtn = $('.hlv-board-archive[data-board-archive="' + slug + '"]');
+          check("у временной доски есть кнопка архивации", !!archBtn);
+          if (archBtn) {
+            click(archBtn);
+            await sleep(400);
+            const modal = $(".hlv-board-archive-modal");
+            check("архивация открывает модалку подтверждения", !!modal &&
+              modal.getAttribute("data-archive-board") === slug,
+              modal ? modal.getAttribute("data-archive-board") : "модалки нет");
+            check("в модалке названо имя доски и предупреждение об архиве",
+              !!modal && (modal.textContent || "").indexOf(boardName) !== -1 &&
+              (modal.textContent || "").indexOf("архив") !== -1);
+            const stillThere = await fetchJSON("/api/plugins/kanban/boards");
+            check("открытая модалка ещё не архивирует доску",
+              ((stillThere && stillThere.boards) || []).some((b) => b.slug === slug));
+            check("после открытия модалки доска всё ещё в списке вкладок",
+              !!doc.querySelector('.hlv-board-tab[data-board-slug="' + slug + '"]'));
+
+            const cancelBtn = $(".hlv-board-archive-modal [data-board-archive-cancel]");
+            check("в модалке есть кнопка отмены", !!cancelBtn);
+            if (cancelBtn) {
+              click(cancelBtn);
+              await sleep(350);
+              check("отмена закрывает модалку без архивации",
+                !$(".hlv-board-archive-modal"));
+              const afterCancel = await fetchJSON("/api/plugins/kanban/boards");
+              check("после отмены доска не архивирована, настройки на месте",
+                ((afterCancel && afterCancel.boards) || []).some((b) => b.slug === slug) &&
+                !!$('.hlv-board-settings[data-board-settings="' + slug + '"]'));
+            }
+
+            // Confirmation: archive for real through the modal.
+            const archBtnAgain = $('.hlv-board-archive[data-board-archive="' + slug + '"]');
+            if (archBtnAgain) click(archBtnAgain);
+            await sleep(350);
+            const confirmBtn = $(".hlv-board-archive-modal [data-board-archive-confirm]");
+            check("в модалке есть кнопка подтверждения", !!confirmBtn);
+            if (confirmBtn) {
+              click(confirmBtn);
+              for (let i = 0; i < 20; i++) {
+                await sleep(400);
+                if (!$(".hlv-board-archive-modal") &&
+                    !doc.querySelector('.hlv-board-tab[data-board-slug="' + slug + '"]')) {
+                  break;
+                }
+              }
+              await sleep(500);
+              check("после подтверждения модалка закрылась",
+                !$(".hlv-board-archive-modal"));
+              check("вкладка архивной доски исчезла из списка",
+                !doc.querySelector('.hlv-board-tab[data-board-slug="' + slug + '"]'));
+              check("UI вернулся к обычному виду задач",
+                !!$(".hlv-main") && !$(".hlv-board-settings"));
+              const boardList = $(".hlv-board-list");
+              check("выбор доски снят после архивации",
+                !!boardList && boardList.getAttribute("data-active-board") === "" &&
+                !$(".hlv-board-tab.active"));
+              const note = $(".hlv-board-note");
+              check("UI сообщает, что доска ушла в архив",
+                !!note && (note.textContent || "").indexOf("в архиве") !== -1,
+                note ? note.textContent : "нет заметки");
+
+              const afterBoards = await fetchJSON("/api/plugins/kanban/boards");
+              check("на бэкенде доски больше нет в живом списке",
+                !((afterBoards && afterBoards.boards) || []).some((b) => b.slug === slug));
+              const archivedList = await fetchJSON(
+                "/api/plugins/kanban/boards?include_archived=true");
+              const tomb = ((archivedList && archivedList.boards) || [])
+                .find((b) => b.slug === slug);
+              check("на бэкенде доска помечена архивной",
+                !!tomb && tomb.archived === true,
+                tomb ? JSON.stringify({ slug: tomb.slug, archived: tomb.archived }) : "нет");
+              let archivedDir = "";
+              try {
+                const archRoot = path.join(KANBAN_BOARDS, "_archived");
+                archivedDir = (fs.readdirSync(archRoot) || [])
+                  .find((n) => n === slug || n.indexOf(slug + "-") === 0) || "";
+              } catch (e) { archivedDir = ""; }
+              check("файлы доски перенесены в boards/_archived", !!archivedDir,
+                archivedDir || "архивного каталога нет");
+            }
+          }
+        }
+      }
+    } finally {
+      // If the block failed while the throwaway board was selected/settings was
+      // open, restore the normal UI so the rest of the harness is not poisoned.
+      const cancelModal = $(".hlv-board-archive-modal [data-board-archive-cancel]");
+      if (cancelModal) { click(cancelModal); await sleep(250); }
+      const activeTemp = doc.querySelector(
+        '.hlv-board-tab.active[data-board-slug="' + slug + '"]');
+      if (activeTemp) { click(activeTemp); await sleep(400); }
+      // Remove the throwaway board's tombstone (or live dir on failure) and its
+      // archived copy. A real board is never matched: slug is unique.
+      try {
+        await fetchJSON(
+          "/api/plugins/kanban/boards/" + encodeURIComponent(slug) + "?delete=true",
+          { method: "DELETE" });
+      } catch (e) { /* already gone */ }
+      try { fs.rmSync(path.join(KANBAN_BOARDS, slug), { recursive: true, force: true }); }
+      catch (e) { /* nothing to remove */ }
+      try {
+        const archRoot = path.join(KANBAN_BOARDS, "_archived");
+        if (fs.existsSync(archRoot)) {
+          for (const n of fs.readdirSync(archRoot)) {
+            if (n === slug || n.indexOf(slug + "-") === 0) {
+              fs.rmSync(path.join(archRoot, n), { recursive: true, force: true });
+            }
+          }
+        }
+      } catch (e) { /* best effort cleanup */ }
+    }
   }
 
   // --- 3. status badges are tinted per status --------------------------
@@ -838,6 +1175,23 @@ const TEST_ASSIGNEE = "default";
         (s) => s.indexOf("\\n") !== -1 && s.indexOf("\n") === -1).length;
       check("нет текста, целиком экранированного в \\n", fullyEscaped === 0,
         "tool-сообщений без настоящих переводов строки: " + fullyEscaped);
+      // Which MODEL each step ran on: the route puts it on every message the
+      // store can speak for (the session's model, or the row's own record for
+      // a failed turn), and the pane signs the row with it. A message without
+      // a model must show NO chip — an invented model name is worse than none.
+      const withModel = trMsgs.filter((m) => m.getAttribute("data-model"));
+      const chipMismatch = withModel.filter((m) => {
+        const chip = m.querySelector(".hlv-transcript-model");
+        return !chip || (chip.textContent || "").trim() !== m.getAttribute("data-model");
+      });
+      check("у сообщения с моделью есть подпись модели", chipMismatch.length === 0,
+        withModel.length + " сообщений с моделью, " + $$(".hlv-transcript-model").length +
+          " подписей" +
+          (chipMismatch.length ? "; расходится: " + chipMismatch.length : ""));
+      const chipsOutOfNowhere = trMsgs.filter((m) => !m.getAttribute("data-model") &&
+        m.querySelector(".hlv-transcript-model"));
+      check("без модели в базе подписи не выдумано", chipsOutOfNowhere.length === 0,
+        chipsOutOfNowhere.length ? "лишних подписей: " + chipsOutOfNowhere.length : "совпадает");
       check("у сообщения-ассистента видны рассуждения или вызовы",
         $$(".hlv-transcript-reasoning").length + $$(".hlv-transcript-call").length > 0,
         "рассуждений: " + $$(".hlv-transcript-reasoning").length +
@@ -1094,7 +1448,8 @@ const TEST_ASSIGNEE = "default";
   // lane, `todo`/`triage` — промежуточные шаги, которые стенд проходит и
   // сразу покидает. `ready` не используется вовсе: это очередь диспетчера.
   {
-    const curBoard = ($(".hlv-board-select") || {}).value || "";
+    const curTab = $(".hlv-board-tab.active");
+    const curBoard = (curTab && curTab.getAttribute("data-board-slug")) || "";
     const pickBoard = curBoard ||
       ((boards0.boards[0] || {}).slug) || "default";
     const token = "pick" + Date.now();
@@ -1378,6 +1733,17 @@ const TEST_ASSIGNEE = "default";
     check(
       "в списке досок есть пустая опция-заглушка",
       Array.from(boardSel.options).some((o) => o.value === "")
+    );
+    check(
+      "в списке досок формы — название, а не slug",
+      Array.from(boardSel.options)
+        .filter((o) => o.value)
+        .every((o) => {
+          const label = (o.textContent || "").trim();
+          return !!label && label !== o.value && label.indexOf(o.value + " — ") !== 0;
+        }),
+      Array.from(boardSel.options).slice(0, 5).map((o) =>
+        (o.value || "∅") + " → " + (o.textContent || "").trim()).join(" | ")
     );
     // The board is REQUIRED (ТЗ): the combobox is outlined in red until one
     // is picked, so the "you still have to choose this" is visible, not just
@@ -2850,10 +3216,15 @@ const TEST_ASSIGNEE = "default";
     setInputValue($(".hlv-search-input"), id);
     await sleep(400);
     const idHits = $$(".hlv-row").map((r) => r.getAttribute("data-task-id"));
+    // The target must be THERE and the list must really narrow down. A second
+    // hit is legitimate: the search reads bodies too, and a review card's body
+    // cites the card it reviews by id ("Карточка `t_…` меняла …"), which is
+    // exactly how the operator finds a review by the id it names.
     check(
-      "поиск по id задачи находит ровно эту карточку",
-      !!id && idHits.length === 1 && idHits[0] === id,
-      "запрос «" + id + "» → " + idHits.length + " из " + beforeId
+      "поиск по id задачи находит эту карточку",
+      !!id && idHits.indexOf(id) !== -1 && idHits.length <= 3 && idHits.length < beforeId,
+      "запрос «" + id + "» → " + idHits.length + " из " + beforeId +
+        (idHits.indexOf(id) === -1 ? " (целевой карточки нет!)" : "")
     );
     // A partial id works too — an id is typed from memory, not pasted whole.
     if (id && id.length > 4) {
@@ -2885,13 +3256,14 @@ const TEST_ASSIGNEE = "default";
   // of the UI — the values are re-read from the server after the write.
   {
     // Earlier sections drive the board selector, so the list may be showing one
-    // board. The throwaway card goes on `default`; without switching the filter
-    // back to "all boards" it would simply be filtered out of the list below and
+    // board. The throwaway card goes on `default`; without clearing the active
+    // board tab first it would simply be filtered out of the list below and
     // every later check would fail for a reason that has nothing to do with the
-    // tab. "" is the "Все доски" value (ALL_BOARDS).
-    const boardSel = $(".hlv-board-select");
-    if (boardSel) {
-      setSelectValue(boardSel, "");
+    // tab. Clicking the active tab again is the no-board (merged) state; "" is
+    // the ALL_BOARDS sentinel behind it.
+    const activeBoardTab = $(".hlv-board-tab.active");
+    if (activeBoardTab) {
+      click(activeBoardTab);
       await sleep(600);
     }
     const b0 = await fetchJSON("/api/plugins/kanban/boards");
@@ -3115,6 +3487,35 @@ const TEST_ASSIGNEE = "default";
       check("карандаш у исполнителя есть", !!whoPencil,
         whoPencil ? "найден" : "нет .hlv-pencil рядом с «исполнитель»");
       const profs = (await fetchJSON("/api/plugins/kanban/profiles")).profiles || [];
+      // Under the executor the card must name the MODEL it will run on: the
+      // pair belongs to the profile (or to the task's override), and before
+      // this line it was visible only in the create form — a reader of a live
+      // card had to guess it.
+      const whoModel = $(".hlv-assignee-model");
+      check("под исполнителем написана модель", !!whoModel,
+        whoModel ? (whoModel.textContent || "").trim() : "нет .hlv-assignee-model");
+      if (whoModel && whoValue) {
+        const whoName = (whoValue.textContent || "").trim().replace(/^@/, "");
+        const modelText = (whoModel.textContent || "").trim();
+        const whoPair = profs.find((p) => p.name === whoName) || null;
+        if (whoPair) {
+          check("модель под исполнителем совпадает с парой профиля",
+            modelText.indexOf(whoPair.model || "\u0000") !== -1 &&
+              (!whoPair.provider || modelText.indexOf(whoPair.provider) !== -1),
+            "профиль " + whoPair.provider + " · " + whoPair.model +
+              " / панель «" + modelText + "»");
+        } else {
+          // The stand's card is usually UNASSIGNED (a card with a live
+          // profile could be picked up by the dispatcher), so the honest
+          // answer here is "no model" — and the line must say exactly that.
+          check("у карточки без исполнителя модель названа «не назначена»",
+            /не назначена/.test(modelText), "панель «" + modelText + "»");
+        }
+        check("подсказка модели объясняет её источник",
+          /профиля|override|не известна|не назначена|не выбран/.test(
+            whoModel.getAttribute("title") || ""),
+          whoModel.getAttribute("title"));
+      }
       const WANT_WHO = (profs[0] || {}).name;
       check("есть установленный профиль для проверки", !!WANT_WHO,
         WANT_WHO || "маршрут /profiles отдал пустой список");
@@ -3175,6 +3576,12 @@ const TEST_ASSIGNEE = "default";
               afterWho2 && !afterWho2.assignee,
               afterWho2 ? "на доске assignee=" + JSON.stringify(afterWho2.assignee)
                         : "нет задачи");
+            // With no executor there is no model to name — the line says so
+            // instead of keeping the previous profile's pair.
+            const modelAfter = $(".hlv-assignee-model");
+            check("без исполнителя модель названа «не назначена»",
+              !!modelAfter && /не назначена/.test(modelAfter.textContent || ""),
+              modelAfter ? (modelAfter.textContent || "").trim() : "нет .hlv-assignee-model");
           }
         }
       }
