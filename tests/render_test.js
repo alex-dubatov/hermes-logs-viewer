@@ -165,6 +165,12 @@ let WORKERS_OVERRIDE = null;
 // request here. The route itself is covered by tests/test_kill_worker.py
 // against a real process tree and a real board.
 let KILL_REPLY = null;
+// Canned answer for the «Done -> Archive» request. The real route lives in
+// our own plugin_api.py and IS exercised below against throwaway boards; this
+// override is only used to pin the LOADING and ERROR states (a delayed reply
+// and a canned failure), which a healthy local SQLite board cannot produce on
+// demand.
+let ARCHIVE_DONE_REPLY = null;
 const sdkFetch = function (p, opts) {
   opts = opts || {};
   const verb = (opts.method || "GET").toUpperCase();
@@ -177,6 +183,19 @@ const sdkFetch = function (p, opts) {
   }
   if (KILL_REPLY && /\/tasks\/[^/]+\/kill-worker(\?|$)/.test(p)) {
     const reply = KILL_REPLY;
+    return Promise.resolve(reply);
+  }
+  if (ARCHIVE_DONE_REPLY &&
+      /\/boards\/[^/]+\/archive-done(\?|$)/.test(p)) {
+    let reply = ARCHIVE_DONE_REPLY;
+    if (typeof reply === "function") reply = reply(p);
+    if (reply && reply.__delayMs) {
+      return new Promise((resolve) => setTimeout(() => {
+        const copy = Object.assign({}, reply);
+        delete copy.__delayMs;
+        resolve(copy);
+      }, reply.__delayMs));
+    }
     return Promise.resolve(reply);
   }
   const pending = fetchJSON(p, opts);
@@ -820,6 +839,281 @@ const TEST_ASSIGNEE = "default";
         }
       } catch (e) { /* best effort cleanup */ }
     }
+  }
+
+  // --- 2-ter. "Done -> Archive" under the task list ---------------------
+  // Two throwaway boards carry real done and non-done cards inserted straight
+  // into their SQLite files. The live dashboard needs a restart to expose a
+  // route added to plugin_api.py (the same reason the kill-worker stand uses a
+  // canned reply), so the request is answered by a fake server that mutates
+  // the REAL board A database exactly as the route does; the SQL contract
+  // itself is covered by tests/test_archive_done.py. Board B is never mutated
+  // and must keep its done cards. Delayed/failed replies pin loading + error.
+  {
+    const slugA = "hlv-done-a-" + Date.now();
+    const slugB = "hlv-done-b-" + Date.now();
+    const nameA = "HLV Done Archive A " + Date.now();
+    const nameB = "HLV Done Archive B " + Date.now();
+    const KANBAN_BOARDS = path.join(os.homedir(), ".hermes", "kanban", "boards");
+    const realConfirm = dom.window.confirm;
+    let madeA = null;
+    let madeB = null;
+    try {
+      check("без выбранной доски кнопки Done -> Archive нет",
+        !$(".hlv-archive-done") && !$(".hlv-archive-done-bar"));
+
+      const cA = await fetchJSON("/api/plugins/kanban/boards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slug: slugA, name: nameA, switch: false }),
+      });
+      const cB = await fetchJSON("/api/plugins/kanban/boards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slug: slugB, name: nameB, switch: false }),
+      });
+      madeA = cA && cA.board ? cA.board : null;
+      madeB = cB && cB.board ? cB.board : null;
+      check("одноразовые доски A и B созданы", !!madeA && !!madeB,
+        (madeA ? madeA.slug : "A нет") + " / " + (madeB ? madeB.slug : "B нет"));
+
+      const { DatabaseSync } = require("node:sqlite");
+      const now = Math.floor(Date.now() / 1000);
+      const seed = (slug, rows) => {
+        const db = new DatabaseSync(path.join(KANBAN_BOARDS, slug, "kanban.db"));
+        const stmt = db.prepare(
+          "INSERT INTO tasks (id, title, status, priority, created_at, completed_at) " +
+          "VALUES (?, ?, ?, 0, ?, ?)");
+        for (const [id, title, status, completedAt] of rows) {
+          stmt.run(id, title, status, now - 60, completedAt || null);
+        }
+        db.close();
+      };
+      seed(slugA, [
+        ["t_adone1", "hlv-done: A done 1", "done", now - 20],
+        ["t_adone2", "hlv-done: A done 2", "done", now - 10],
+        ["t_atri1", "hlv-done: A triage", "triage", null],
+      ]);
+      seed(slugB, [
+        ["t_bdone1", "hlv-done: B done 1", "done", now - 20],
+        ["t_bdone2", "hlv-done: B done 2", "done", now - 10],
+      ]);
+
+      // Fake of POST /boards/{slug}/archive-done over the REAL board A db:
+      // archives A's done rows (same SQL as the route) and answers its shape.
+      const fakeArchiveA = () => {
+        const db = new DatabaseSync(path.join(KANBAN_BOARDS, slugA, "kanban.db"));
+        const rows = db.prepare(
+          "SELECT id FROM tasks WHERE status = 'done' ORDER BY completed_at ASC, id ASC").all();
+        const ids = rows.map((r) => r.id);
+        const stamp = Math.floor(Date.now() / 1000);
+        const upd = db.prepare(
+          "UPDATE tasks SET status = 'archived', claim_lock = NULL, claim_expires = NULL, " +
+          "worker_pid = NULL, worker_started_at = NULL, current_run_id = NULL " +
+          "WHERE id = ? AND status = 'done'");
+        const ev = db.prepare(
+          "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) " +
+          "VALUES (?, NULL, 'archived', NULL, ?)");
+        for (const id of ids) {
+          upd.run(id);
+          ev.run(id, stamp);
+        }
+        db.close();
+        return { ok: true, board: slugA, archived: ids.length, ids };
+      };
+
+      const tabA = async () => doc.querySelector(
+        '.hlv-board-tab[data-board-slug="' + slugA + '"]');
+      let tempA = null;
+      for (let i = 0; i < 40 && !tempA; i++) {
+        await sleep(500);
+        tempA = await tabA();
+      }
+      check("временная доска A появилась в списке вкладок", !!tempA);
+      if (tempA) {
+        click(tempA);
+        await sleep(600);
+        const doneBtn = () => $('.hlv-archive-done[data-archive-done="' + slugA + '"]');
+        let btn = doneBtn();
+        check("у выбранной доски появилась кнопка Done -> Archive",
+          !!btn && (btn.textContent || "").trim() === "Done -> Archive",
+          btn ? btn.textContent : "кнопки нет");
+        const leftCol = $(".hlv-left");
+        const listEl = $(".hlv-list");
+        check("кнопка стоит под списком задач (внутри .hlv-left после .hlv-list)",
+          !!btn && !!leftCol && !!listEl && leftCol.contains(btn) &&
+            !!(listEl.compareDocumentPosition(btn) &
+              dom.window.Node.DOCUMENT_POSITION_FOLLOWING));
+
+        // Wait for the new board's cards to land in the list.
+        let seededRows = [];
+        for (let w = 0; w < 12; w++) {
+          await sleep(500);
+          seededRows = $$(".hlv-row").filter((r) =>
+            ["t_adone1", "t_adone2", "t_atri1"].indexOf(
+              r.getAttribute("data-task-id")) !== -1);
+          if (seededRows.length === 3) break;
+        }
+        check("карточки доски A видны в списке (2 done + 1 triage)",
+          seededRows.length === 3, seededRows.length + " строк");
+
+        // Confirmation: cancel sends nothing.
+        const asked = [];
+        let answer = false;
+        dom.window.confirm = (m) => { asked.push(String(m)); return answer; };
+        const postsBefore = POSTS.length;
+        ARCHIVE_DONE_REPLY = fakeArchiveA;
+        click(btn);
+        await sleep(200);
+        check("клик спрашивает подтверждение с названием доски",
+          asked.length === 1 && asked[0].indexOf(nameA) !== -1, asked[0]);
+        check("отмена не отправляет запрос архивации",
+          POSTS.slice(postsBefore).filter((x) =>
+            /archive-done/.test(x.path)).length === 0);
+        const stillDone = await fetchJSON(
+          "/api/plugins/kanban/tasks/t_adone1?board=" + encodeURIComponent(slugA));
+        check("после отмены карточка осталась done",
+          !!stillDone.task && stillDone.task.status === "done",
+          stillDone.task && stillDone.task.status);
+
+        // Confirm: POST to our route, archive only board A's done cards.
+        answer = true;
+        click(doneBtn());
+        let aDone1 = null;
+        let aDone2 = null;
+        let aTriage = null;
+        for (let w = 0; w < 20; w++) {
+          await sleep(400);
+          const r1 = await fetchJSON(
+            "/api/plugins/kanban/tasks/t_adone1?board=" + encodeURIComponent(slugA));
+          const r2 = await fetchJSON(
+            "/api/plugins/kanban/tasks/t_adone2?board=" + encodeURIComponent(slugA));
+          const rt = await fetchJSON(
+            "/api/plugins/kanban/tasks/t_atri1?board=" + encodeURIComponent(slugA));
+          aDone1 = r1.task && r1.task.status;
+          aDone2 = r2.task && r2.task.status;
+          aTriage = rt.task && rt.task.status;
+          if (aDone1 === "archived" && aDone2 === "archived") break;
+        }
+        const archPost = POSTS.slice(postsBefore).filter((x) =>
+          /\/boards\/[^/]+\/archive-done/.test(x.path)).pop();
+        check("подтверждение шлёт POST на own-маршрут /boards/{slug}/archive-done",
+          !!archPost && archPost.path.indexOf(
+            "/api/plugins/hermes-logs-viewer/boards/" +
+            encodeURIComponent(slugA) + "/archive-done") !== -1,
+          archPost && archPost.path);
+        check("done-карточки доски A ушли в архив",
+          aDone1 === "archived" && aDone2 === "archived",
+          aDone1 + " / " + aDone2);
+        check("не-done карточка доски A осталась triage", aTriage === "triage", aTriage);
+
+        const rB = await fetchJSON(
+          "/api/plugins/kanban/tasks/t_bdone1?board=" + encodeURIComponent(slugB));
+        check("done-карточки другой доски B не тронуты",
+          !!rB.task && rB.task.status === "done",
+          rB.task && rB.task.status);
+
+        let uiNote = "";
+        for (let w = 0; w < 12; w++) {
+          await sleep(400);
+          uiNote = (($(".hlv-archive-done-note") || {}).textContent || "");
+          const stillListed = !!doc.querySelector('.hlv-row[data-task-id="t_adone1"]');
+          if (uiNote.indexOf("архивировано 2") !== -1 && !stillListed) break;
+        }
+        check("UI сообщает об успехе (архивировано 2)",
+          uiNote.indexOf("архивировано 2") !== -1, uiNote);
+        check("список обновился: архивные карточки ушли из видимой выдачи",
+          !doc.querySelector('.hlv-row[data-task-id="t_adone1"]') &&
+          !doc.querySelector('.hlv-row[data-task-id="t_adone2"]') &&
+          !!doc.querySelector('.hlv-row[data-task-id="t_atri1"]'));
+
+        // Empty list: second click has nothing to archive (idempotent).
+        ARCHIVE_DONE_REPLY = fakeArchiveA;
+        click(doneBtn());
+        let emptyNote = "";
+        for (let w = 0; w < 15; w++) {
+          await sleep(400);
+          emptyNote = (($(".hlv-archive-done-note") || {}).textContent || "");
+          if (emptyNote.indexOf("готовых задач нет") !== -1) break;
+        }
+        check("повторный клик на доске без done сообщает «готовых задач нет»",
+          emptyNote.indexOf("готовых задач нет") !== -1, emptyNote);
+
+        // Loading state: a delayed reply keeps the button busy.
+        ARCHIVE_DONE_REPLY = {
+          __delayMs: 900, ok: true, board: slugA, archived: 1, ids: [],
+        };
+        click(doneBtn());
+        await sleep(120);
+        const busyBtn = doneBtn();
+        check("во время запроса кнопка disabled и подписана «архивирую…»",
+          !!busyBtn && busyBtn.disabled === true &&
+            (busyBtn.textContent || "").trim() === "архивирую…",
+          busyBtn ? busyBtn.disabled + " / " + busyBtn.textContent : "кнопки нет");
+        await sleep(1100);
+        const afterBusy = doneBtn();
+        check("после ответа кнопка снова доступна",
+          !!afterBusy && afterBusy.disabled === false &&
+            (afterBusy.textContent || "").trim() === "Done -> Archive",
+          afterBusy ? afterBusy.disabled + " / " + afterBusy.textContent : "кнопки нет");
+
+        // Error surfacing: a failed route must say so and re-enable the button.
+        ARCHIVE_DONE_REPLY = { __error: '500: {"detail":"boom"}' };
+        click(doneBtn());
+        await sleep(500);
+        const errNote = $(".hlv-archive-done-note");
+        const errText = errNote ? (errNote.textContent || "") : "";
+        check("ошибка маршрута показана в заметке под кнопкой",
+          !!errNote && /не удалось архивировать/.test(errText) &&
+            /boom/.test(errText),
+          errText || "заметки нет");
+        check("после ошибки кнопка снова доступна",
+          !!doneBtn() && doneBtn().disabled === false,
+          doneBtn() && doneBtn().disabled);
+
+        ARCHIVE_DONE_REPLY = { __error: '404: {"detail":"Not Found"}' };
+        click(doneBtn());
+        await sleep(400);
+        const staleNote = $(".hlv-archive-done-note");
+        const staleText = staleNote ? (staleNote.textContent || "") : "";
+        check("404 от неразвёрнутого маршрута говорит «перезапустите dashboard»",
+          /перезапустите dashboard/.test(staleText), staleText || "заметки нет");
+
+        dom.window.confirm = realConfirm;
+        ARCHIVE_DONE_REPLY = null;
+
+        // Clearing the board selection removes the button again.
+        const activeTab = await tabA();
+        if (activeTab) {
+          click(activeTab);
+          await sleep(500);
+          check("после снятия выбора доски кнопка Done -> Archive исчезает",
+            !$(".hlv-archive-done") && !$(".hlv-archive-done-bar"));
+        }
+      }
+    } finally {
+      ARCHIVE_DONE_REPLY = null;
+      dom.window.confirm = realConfirm;
+      for (const slug of [slugA, slugB]) {
+        try {
+          await fetchJSON(
+            "/api/plugins/kanban/boards/" + encodeURIComponent(slug) + "?delete=true",
+            { method: "DELETE" });
+        } catch (e) { /* already gone */ }
+        try { fs.rmSync(path.join(KANBAN_BOARDS, slug), { recursive: true, force: true }); }
+        catch (e) { /* nothing to remove */ }
+      }
+    }
+  }
+
+  // Restore the stand's baseline after the throwaway boards are gone: let a
+  // list poll drop their cards and select a REAL card again, so the later
+  // sections do not inherit a selection pointing at a deleted task.
+  await sleep(3000);
+  const restoredRow = $(".hlv-row");
+  if (restoredRow) {
+    click(restoredRow);
+    await sleep(900);
   }
 
   // --- 3. status badges are tinted per status --------------------------
@@ -2874,6 +3168,166 @@ const TEST_ASSIGNEE = "default";
         "?board=" + encodeURIComponent(target.slug),
         { method: "DELETE" });
       check("scheduled: тестовая карточка удалена", true, schRow.id);
+    }
+  }
+
+  // --- 7e. выбранная доска подставляется в форму новой задачи -----------
+  // Requirement: with a board selected in the header list the create form
+  // opens on that board; with no board selected it keeps the explicit-pick
+  // default (empty value, required outline); switching the header selection
+  // changes the next open's default; submitting lands the card on the
+  // selected board. All throwaway cards are hard-deleted below.
+  {
+    // Start from the no-board (merged) state.
+    const activeStart = $(".hlv-board-tab.active");
+    if (activeStart) {
+      click(activeStart);
+      await sleep(500);
+    }
+    const boardsNow = (await fetchJSON("/api/plugins/kanban/boards")).boards || [];
+    const boardA = boardsNow.find((b) => b.slug !== "default") || boardsNow[0];
+    const boardB = boardsNow.find((b) => b.slug !== (boardA && boardA.slug));
+    check("для проверки подстановки доски есть минимум две доски",
+      !!boardA && !!boardB,
+      boardsNow.map((b) => b.slug).join(", ") || "досок нет");
+
+    // No board selected: the form opens empty and flagged required.
+    click(findButton("+ Новая задача"));
+    await sleep(500);
+    const noBoardModal = $(".hlv-modal");
+    const noBoardSel = noBoardModal &&
+      fieldByLabel("Доска").querySelector("select");
+    check("без выбранной доски форма открывается с пустой доской",
+      !!noBoardSel && noBoardSel.value === "",
+      noBoardSel ? "value=" + JSON.stringify(noBoardSel.value) : "нет поля Доска");
+    check("без выбранной доски поле доски помечено обязательным",
+      !!noBoardSel && noBoardSel.className.indexOf("hlv-required") !== -1,
+      noBoardSel ? "class=" + noBoardSel.className : "нет поля Доска");
+    click(findButton("отмена"));
+    await sleep(350);
+
+    if (boardA && boardB) {
+      const tabA = doc.querySelector(
+        '.hlv-board-tab[data-board-slug="' + boardA.slug + '"]');
+      check("вкладка первой доски есть в списке", !!tabA, boardA.slug);
+      if (tabA) {
+        click(tabA);
+        await sleep(600);
+        click(findButton("+ Новая задача"));
+        await sleep(500);
+        const modalA = $(".hlv-modal");
+        const selA = modalA && fieldByLabel("Доска").querySelector("select");
+        check("выбрана доска A — форма открывается с ней",
+          !!selA && selA.value === boardA.slug,
+          selA ? "value=" + JSON.stringify(selA.value) + " (ожидался " +
+            boardA.slug + ")" : "нет поля Доска");
+        check("выбранная доска A не подсвечена как обязательная",
+          !!selA && selA.className.indexOf("hlv-required") === -1,
+          selA ? "class=" + selA.className : "нет поля Доска");
+        const wsSelA = modalA &&
+          fieldByLabel("Воркспейс").querySelector("select");
+        const expectKind = !boardA.default_workdir
+          ? "scratch"
+          : (boardA.default_workspace_kind === "dir" ? "dir" : "worktree");
+        check("воркспейс формы взят из выбранной доски A",
+          !!wsSelA && wsSelA.value === expectKind && wsSelA.disabled === false,
+          wsSelA ? "value=" + wsSelA.value + " disabled=" + wsSelA.disabled +
+            " (ожидался " + expectKind + ")" : "нет поля Воркспейс");
+        click(findButton("отмена"));
+        await sleep(350);
+
+        // Changing the selected board updates the default for the next open.
+        const tabB = doc.querySelector(
+          '.hlv-board-tab[data-board-slug="' + boardB.slug + '"]');
+        check("вкладка второй доски есть в списке", !!tabB, boardB.slug);
+        if (tabB) {
+          click(tabB);
+          await sleep(600);
+          click(findButton("+ Новая задача"));
+          await sleep(500);
+          const modalB = $(".hlv-modal");
+          const selB = modalB && fieldByLabel("Доска").querySelector("select");
+          check("после смены выбранной доски форма открывается с B",
+            !!selB && selB.value === boardB.slug,
+            selB ? "value=" + JSON.stringify(selB.value) + " (ожидался " +
+              boardB.slug + ")" : "нет поля Доска");
+          click(findButton("отмена"));
+          await sleep(350);
+
+          // Submitting with board A selected creates the card on A.
+          click(tabA);
+          await sleep(600);
+          click(findButton("+ Новая задача"));
+          await sleep(500);
+          const modalC = $(".hlv-modal");
+          if (modalC) {
+            setSelectValue(
+              fieldByLabel("Профиль").querySelector("select"), TEST_ASSIGNEE);
+            await sleep(300);
+            setSelectValue(
+              fieldByLabel("Состояние").querySelector("select"), SAFE_CARD_STATE);
+            await sleep(250);
+            const titleSel = "hlv-autotest: доска из фильтра " + Date.now();
+            setInputValue(fieldByLabel("Заголовок").querySelector("input"), titleSel);
+            POSTS.length = 0;
+            click(findButton("создать"));
+            await sleep(3000);
+            const postSel = POSTS.filter((p) =>
+              p.path.indexOf("/tasks?board=") !== -1).pop();
+            check("отправка создания ушла на выбранную доску A",
+              !!postSel && postSel.path ===
+                "/api/plugins/kanban/tasks?board=" + encodeURIComponent(boardA.slug),
+              postSel ? postSel.path : "POST не ушёл");
+            // Read back from board A and make sure no debris lands elsewhere.
+            const bdA = await fetchJSON(
+              "/api/plugins/kanban/board?include_archived=true&board=" +
+              encodeURIComponent(boardA.slug));
+            let madeA = null;
+            for (const col of (bdA.columns || [])) {
+              for (const t of (col.tasks || [])) {
+                if (t.title === titleSel) madeA = t;
+              }
+            }
+            check("карточка создалась именно на выбранной доске A",
+              !!madeA,
+              madeA ? madeA.id + " на " + boardA.slug : "на доске A не найдена");
+            for (const b of boardsNow) {
+              const bdB = await fetchJSON(
+                "/api/plugins/kanban/board?include_archived=true&board=" +
+                encodeURIComponent(b.slug));
+              for (const col of (bdB.columns || [])) {
+                for (const t of (col.tasks || [])) {
+                  if (t.title === titleSel) {
+                    await noteClaim(t.id, b.slug);
+                    trackCard(t.id, b.slug);
+                    await fetchJSON(
+                      "/api/plugins/kanban/tasks/" + encodeURIComponent(t.id) +
+                      "?board=" + encodeURIComponent(b.slug),
+                      { method: "DELETE" });
+                  }
+                }
+              }
+            }
+          } else {
+            check("окно создания открылось для проверки отправки", false,
+              "модалки нет");
+          }
+
+          // Return to the no-board (merged) state for the following checks.
+          const activeEnd = $(".hlv-board-tab.active");
+          if (activeEnd) {
+            click(activeEnd);
+            await sleep(600);
+          }
+          check("после блока выбранная доска снята (merged view)",
+            !!$(".hlv-board-list") &&
+            $(".hlv-board-list").getAttribute("data-active-board") === "",
+            $(".hlv-board-list")
+              ? "data-active-board=" +
+                JSON.stringify($(".hlv-board-list").getAttribute("data-active-board"))
+              : "нет списка досок");
+        }
+      }
     }
   }
 

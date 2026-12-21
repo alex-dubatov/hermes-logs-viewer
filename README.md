@@ -531,7 +531,7 @@ The “+ Новая задача” (“+ New task”) button in the header open
 | Priority | a number, 0 = default; higher — the dispatcher takes it earlier |
 | Time, min | the worker's time limit **in minutes**; **0 = infinite** |
 | State | `ready` (default) / `todo` / `scheduled` / `triage` / `blocked` |
-| Board | any board from the list; **required, chosen explicitly** |
+| Board | any board from the list; **required** — opens on the board selected in the header list (empty when no board is selected there) |
 | Project | **every project of the profile**, tagged with its board; own ones first; empty = a card without a project; **enabled after a board is picked** |
 | Workspace | `scratch` / `dir` / `worktree` + a path; **enabled after a board is picked** |
 
@@ -547,9 +547,13 @@ Nine decisions worth knowing:
   dispatcher stuck: ready queue non-empty for N consecutive ticks but 0 workers spawned”.
   If `kanban.default_assignee` is configured, unassigned cards are still taken — but that
   is an operator setting, not a choice of the form, so it cannot be relied on.
-- **The board is required explicitly.** The form opens with an empty value and does not
-  create without a picked board — a task must not silently land on `default` or on the
-  board accidentally left in the header filter.
+- **The board defaults to the selected board and stays required.** When a board is
+  selected in the header list, the form opens with that board preselected (and its
+  workspace defaults applied); changing the selected board changes the default on the
+  next open. With no board selected (the merged view) the form opens with an empty value
+  and does not create without a picked board — a task must not silently land on `default`
+  or on the board accidentally left in the header filter. Choosing the empty option in
+  the form always flags the field required and refuses submit until a board is picked.
 - **The workspace is locked until a board is picked.** It is derived from the board
   (`default_workdir` + `default_workspace_kind`), and picking a board overwrites it. If the
   field were active earlier, any user's choice would silently disappear after one click.
@@ -1064,6 +1068,7 @@ Our own `plugin_api.py` serves exactly what the bundled plugin lacks:
 | `DELETE /tasks/{id}/comments/{cid}` | delete one comment (+ its paired `commented` event); `409` when the worker has already seen it, unless `force=1` |
 | `GET /projects[?board=]` | projects with their `board_slug` and `primary_is_repo` — what the bundled plugin lacks (see below) |
 | `POST /tasks/{id}/kill-worker?board=…` | kill the card's worker **process tree** and bring the board in line: claim released, run closed as `killed`, a sticky `blocked` event (see “оборвать воркер”) |
+| `POST /boards/{slug}/archive-done` | archive every card with status exactly `done` on ONE board — the “Done -> Archive” button under the task list (board-scoped, idempotent; 0 on an empty done list) |
 | `GET /transcript` | the card's live transcript from the owner profile's store (see below) |
 | `GET /tasks/{id}/live` | tokens of the **current** model call: the live reasoning block (see below) |
 
@@ -1189,7 +1194,7 @@ Poll frequencies: the task list 2 s, the log 1.2 s, **the transcript 2 s**, **th
 ## Verification
 
 `tests/render_test.js` is a stand that loads `dist/index.js` into **jsdom**, boots a real
-React and talks to the **live dashboard**, then clicks on the real UI. **417 checks**: the
+React and talks to the **live dashboard**, then clicks on the real UI. **429 checks**: the
 header layout (including the horizontal board list, that no board is selected by default and
 that each board tab carries a `title`), the badge rules for all 9 statuses, the absence of rounded corners, search (by
 title, by description, **by task id and by its beginning**, an empty result, the clear
@@ -1197,8 +1202,10 @@ button), **the tab strip and the «оборвать воркер» button** (see
 “main” tab with a live round-trip of a description edit and **a check that the
 poll does not clobber the text being typed** (the stand waits 6.5 s — longer than the 5 s poll
 period — and makes sure the textarea is intact; the edit is cancelled and the card is left
-untouched), the new-task form (an empty board by default, a refusal to create without a board,
-**the workspace locked until a board is picked and unlocked after**, **time in minutes → 1800
+untouched), the new-task form (an empty board with no board selected and a refusal to create
+without a board, **the board selected in the header preselected on open and switching with
+the header selection**, **the workspace locked until a board is picked and unlocked after**,
+**time in minutes → 1800
 seconds in the DB**, the ready state, the worktree/dir/scratch suggestion from the board,
 moving the created card to `todo` and no lying in the creation result), and the project
 choice: the list contains **all** projects of the profile, the order “own → foreign →

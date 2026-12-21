@@ -93,6 +93,26 @@ Endpoints:
      thread uses, in one transaction, and it leaves an ``edited`` event behind
      so the built-in Kanban tab's activity feed shows the change.
 
+  POST /boards/{slug}/archive-done   -> {"ok": true, "board": "<slug>",
+                                          "archived": <int>, "ids": [<task ids>]}
+     Archive EVERY task whose status is exactly ``done`` on ONE board.
+
+     WHY THIS ROUTE EXISTS: the bundled Kanban plugin has ``POST /tasks/bulk``
+     (which needs an explicit ``ids`` list) but no per-board bulk route, and
+     ``DELETE /boards/{slug}`` archives the whole board. The board panel's
+     "Done -> Archive" button must archive only the finished cards of the
+     selected board without the UI having to enumerate them first and race a
+     fresh ``done`` card appearing between fetch and click.
+
+     Board scoping: only ``_board_db_path(slug)`` is opened; a request for
+     board A can never touch board B. Idempotent: only rows with status
+     ``done`` are selected, so a second call returns ``archived: 0`` and does
+     not add duplicate events. Every archived card gets the same terminal
+     shape ``kanban_db.archive_task`` writes — status ``archived``, claim and
+     worker fields cleared, any still-open run closed, an ``archived`` event
+     appended. 400 on a malformed slug, 404 when the board has no database,
+     500 when the DB write fails.
+
   POST /tasks/{task_id}/kill-worker?board=default
         -> {"ok": true, "task_id", "board", "killed": [pid…],
             "claim_released": bool, "status": "blocked", "message"}
@@ -1361,6 +1381,82 @@ def _resolve_board_slug(board: Optional[str]) -> "tuple[str, Optional[JSONRespon
         return _normalize_board(board), None
     except ValueError as e:
         return "", JSONResponse({"error": str(e)}, status_code=400)
+
+
+@router.post("/boards/{slug}/archive-done")
+async def archive_done_tasks(slug: str):
+    """Archive every ``done`` task of ONE board — the "Done -> Archive" button.
+
+    Board-scoped by construction: only this slug's database is opened, so a
+    call for board A cannot touch board B. Idempotent: the SELECT takes rows
+    whose status is exactly ``done``, so a repeated call answers
+    ``archived: 0`` and appends no duplicate events. Non-done cards (running,
+    ready, blocked, review, todo, triage, scheduled) and already-archived ones
+    are left untouched.
+
+    Each moved card gets the terminal row shape ``kanban_db.archive_task``
+    writes: status ``archived``, claim + worker columns cleared, current run
+    cleared, and an ``archived`` event appended — all inside one transaction,
+    so a mid-way DB error leaves the board as it was.
+    """
+    def _run():
+        norm, err = _resolve_board_slug(slug)
+        if err is not None:
+            return err
+        db_path = _board_db_path(norm)
+        if not db_path.exists():
+            return JSONResponse(
+                {"error": f"board '{norm}' not found (no {db_path})"},
+                status_code=404,
+            )
+        try:
+            con = _rw_connect(db_path)
+        except sqlite3.Error as e:
+            return JSONResponse(
+                {"error": f"cannot open {db_path}: {e}"}, status_code=500
+            )
+        try:
+            with con:  # one transaction: all done cards move or none do
+                rows = con.execute(
+                    "SELECT id FROM tasks WHERE status = 'done' "
+                    "ORDER BY completed_at ASC, id ASC"
+                ).fetchall()
+                ids = [r["id"] for r in rows]
+                now = int(time.time())
+                for tid in ids:
+                    con.execute(
+                        "UPDATE tasks SET status = 'archived', "
+                        "    claim_lock = NULL, claim_expires = NULL, "
+                        "    worker_pid = NULL, worker_started_at = NULL, "
+                        "    current_run_id = NULL "
+                        "WHERE id = ? AND status = 'done'",
+                        (tid,),
+                    )
+                    # A done card normally has no open run; close one if a
+                    # forced dashboard completion left it behind, mirroring
+                    # kanban_db._end_run(..., outcome='reclaimed').
+                    con.execute(
+                        "UPDATE task_runs SET status = 'reclaimed', "
+                        "    outcome = 'reclaimed', "
+                        "    summary = 'task archived with run still active', "
+                        "    ended_at = ?, claim_expires = NULL "
+                        "WHERE task_id = ? AND ended_at IS NULL",
+                        (now, tid),
+                    )
+                    con.execute(
+                        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+                        "VALUES (?, NULL, 'archived', NULL, ?)",
+                        (tid, now),
+                    )
+        except sqlite3.Error as e:
+            return JSONResponse(
+                {"error": f"write failed: {e}"}, status_code=500
+            )
+        finally:
+            con.close()
+        return {"ok": True, "board": norm, "archived": len(ids), "ids": ids}
+
+    return await asyncio.to_thread(_run)
 
 
 def _task_assignee(con: sqlite3.Connection, task_id: str):

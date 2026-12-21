@@ -540,6 +540,18 @@ function Page() {
     var pickNote = pickNoteState[0];
     var setPickNote = pickNoteState[1];
 
+    // «Done -> Archive» выбранной доски: own route архивирует все её done
+    // карточки. Флаг гасит повторный клик, заметка под кнопкой показывает
+    // итог/ошибку; `reloadTasksRef` даёт немедленное обновление списка, не
+    // дожидаясь двухсекундного опроса.
+    var archiveDoneBusyState = useState(false);
+    var archiveDoneBusy = archiveDoneBusyState[0];
+    var setArchiveDoneBusy = archiveDoneBusyState[1];
+    var archiveDoneNoteState = useState({ kind: "", text: "" });
+    var archiveDoneNote = archiveDoneNoteState[0];
+    var setArchiveDoneNote = archiveDoneNoteState[1];
+    var reloadTasksRef = useRef(null);
+
     // Отмеченные карточки, сверенные с ТЕКУЩИМ списком: ключи карточек, которых
     // в списке уже нет (доска удалена, карточку убрали), в счёт не идут, и
     // групповая запись по ним не пойдёт.
@@ -1010,10 +1022,11 @@ function Page() {
     var draftPriorityState = useState("0");
     var draftPriority = draftPriorityState[0];
     var setDraftPriority = draftPriorityState[1];
-    // The board is deliberately EMPTY on open: the create form requires an
-    // explicit board (ТЗ), so no task can land on an unintended board because a
-    // filter happened to be set. `boardHint` only shows what the picker's
-    // likely target would be.
+    // Default board for the create form: the board selected in the header
+    // filter, or empty (ALL_BOARDS — the merged view) when none is selected.
+    // The form still requires an explicit board: with a header selection it
+    // opens on that board, and with none it opens empty (no silent fallback
+    // to `default`). `boardHint` only names where the task would land.
     var draftBoardState = useState("");
     var draftBoard = draftBoardState[0];
     var setDraftBoard = draftBoardState[1];
@@ -1170,9 +1183,11 @@ function Page() {
         });
       }
       tick();
+      reloadTasksRef.current = tick;
       var h = setInterval(tick, TASK_POLL_MS);
       return function () {
         stop = true;
+        reloadTasksRef.current = null;
         clearInterval(h);
       };
     }, [api]);
@@ -2987,9 +3002,10 @@ function Page() {
     }
 
     // --- New task -------------------------------------------------------
-    // The board a fresh form would land on if the user just hit Enter: the board
-    // the header filter points at, else the route's current board. Shown as a
-    // hint only — `draftBoard` starts empty so the board must be chosen.
+    // The board a fresh form would land on: the board the header filter
+    // points at, else the route's current board. With a header selection the
+    // form opens on that board (seed in openCreate); with none `draftBoard`
+    // starts empty so the board must be chosen explicitly.
     function boardHint() {
       var slug = (board !== ALL_BOARDS && board) ? board
         : (currentBoard || (boards.length ? boards[0].slug : ""));
@@ -3179,8 +3195,12 @@ function Page() {
     }
 
     function openCreate() {
-      setDraftBoard("");
-      applyBoardWorkspace("");
+      // Default to the board selected in the header list (if any). With no
+      // board selected (ALL_BOARDS) this stays empty, preserving the explicit
+      // pick requirement; a selected board can still be changed in the picker.
+      var seedBoard = boardRef.current || ALL_BOARDS;
+      setDraftBoard(seedBoard);
+      applyBoardWorkspace(seedBoard);
       // No project until a board is chosen, same reason the workspace starts
       // empty: a project is bound to one board, and there is no board yet.
       setDraftProject("");
@@ -3750,6 +3770,7 @@ function Page() {
               storeBoard(next);
               if (!next) setBoardView("tasks");
               setBoardNote({ kind: "", text: "" });
+              setArchiveDoneNote({ kind: "", text: "" });
             },
           },
           boardLabel(b)
@@ -5234,8 +5255,10 @@ function Page() {
       })
     );
 
-    // The board picker starts on the empty option and must be chosen explicitly
-        // (ТЗ). The hint only names where the task would land — it never picks.
+    // The board picker defaults to the board selected in the header list and
+    // opens empty when no board is selected there; either way it can be
+    // changed here. The empty option stays available: choosing it flags the
+    // field required and submit refuses until a board is picked.
         var boardOptions = el(
           "select",
           {
@@ -5275,7 +5298,9 @@ function Page() {
           el(
             "option",
             { value: "" },
-            boardHint() ? "— выберите доску (сейчас: " + boardHint() + ") —" : "— выберите доску —"
+            draftBoard
+              ? "— выберите доску —"
+              : boardHint() ? "— выберите доску (сейчас: " + boardHint() + ") —" : "— выберите доску —"
           ),
           boards.map(function (b) {
             return el(
@@ -5784,8 +5809,10 @@ function Page() {
           el("span", { className: "hlv-field-label" }, "Доска"),
           boardOptions,
           el("span", { className: "hlv-modal-hint" },
-            "доску нужно выбрать явно — задача не создастся на «" +
-            (boardHint() || "default") + "» молча")
+            draftBoard
+              ? "доска выбрана — задача появится на ней; можно сменить в списке"
+              : "доску нужно выбрать явно — задача не создастся на «" +
+                (boardHint() || "default") + "» молча")
         ),
         el("label", { className: "hlv-field" },
           el("span", { className: "hlv-field-label" }, "Проект"),
@@ -6394,6 +6421,91 @@ function Page() {
       step();
     }
 
+    // «Done -> Archive»: one click archives EVERY card of the selected board
+    // whose status is exactly `done`, server-side, in a single route call.
+    // Confirmation first (same window.confirm the other destructive actions
+    // use), then a busy state on the button until the answer lands; the list
+    // is refreshed immediately and the board counts are re-read so the header
+    // and settings pane agree with the server.
+    function archiveDoneForBoard() {
+      var slug = boardRef.current;
+      if (!slug || slug === ALL_BOARDS || archiveDoneBusy) return;
+      var bmeta = null;
+      for (var bi = 0; bi < boards.length; bi++) {
+        if (boards[bi].slug === slug) { bmeta = boards[bi]; break; }
+      }
+      var label = bmeta ? boardTitle(bmeta) : slug;
+      if (!window.confirm(
+        "Отправить все задачи в статусе done в архив на доске «" + label + "»?")) {
+        return;
+      }
+      setArchiveDoneNote({ kind: "", text: "" });
+      setArchiveDoneBusy(true);
+      api("/boards/" + encodeURIComponent(slug) + "/archive-done", {
+        method: "POST",
+      }).then(function (r) {
+        setArchiveDoneBusy(false);
+        if (!r || r.__error || r.detail || r.error || r.ok !== true) {
+          var why = (r && (r.detail || r.error || r.__error)) || "нет ответа";
+          // A 404 on this route means the running dashboard predates the
+          // route (plugin_api.py is mounted at process start): name the one
+          // action that fixes it instead of leaking raw HTTP plumbing.
+          if (r && r.__error && /^404\b/.test(String(r.__error))) {
+            why = "маршрут архивации появился после перезапуска dashboard — " +
+              "перезапустите dashboard";
+          }
+          setArchiveDoneNote({
+            kind: "err",
+            text: "не удалось архивировать: " + why,
+          });
+          return;
+        }
+        var n = typeof r.archived === "number" ? r.archived : 0;
+        setArchiveDoneNote({
+          kind: "ok",
+          text: n
+            ? "архивировано " + n + " " + plural(n, "задача", "задачи", "задач")
+            : "готовых задач нет — архивировать нечего",
+        });
+        if (n && Array.isArray(r.ids)) {
+          var okKeys = {};
+          r.ids.forEach(function (id) { okKeys[slug + "/" + id] = true; });
+          applyLocalStatus(okKeys, "archived");
+        }
+        if (reloadTasksRef.current) reloadTasksRef.current();
+        loadBoards().catch(function () {});
+      });
+    }
+
+    // The bulk action only exists for a selected board: with no board there
+    // is no scope to archive, so the bar is not drawn at all. It sits under
+    // the task list, right above the pick bar.
+    var archiveDoneBar = board
+      ? el(
+          "div",
+          { className: "hlv-archive-done-bar" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "hlv-btn hlv-archive-done",
+              disabled: archiveDoneBusy,
+              title: "отправить все задачи статуса done в архив выбранной доски",
+              "data-archive-done": board,
+              onClick: archiveDoneForBoard,
+            },
+            archiveDoneBusy ? "архивирую…" : "Done -> Archive"
+          ),
+          archiveDoneNote.text
+            ? el(
+                "span",
+                { className: "hlv-archive-done-note " + archiveDoneNote.kind },
+                archiveDoneNote.text
+              )
+            : null
+        )
+      : null;
+
     var pickBar = el(
       "div",
       { className: "hlv-pickbar", "data-picked": String(pickedCount) },
@@ -6462,6 +6574,7 @@ function Page() {
       { className: "hlv-left" },
       searchBox,
       list,
+      archiveDoneBar,
       pickBar
     );
 

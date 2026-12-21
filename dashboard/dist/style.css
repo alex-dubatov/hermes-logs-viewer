@@ -209,6 +209,39 @@
   color: var(--color-muted-foreground);
 }
 
+/* «Done -> Archive»: under the task list, above the pick bar. Only drawn when
+   a board is selected (the row itself does not exist otherwise). */
+.hlv-archive-done-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 0;
+  background: var(--color-card);
+  font-size: 0.72rem;
+  color: var(--color-muted-foreground);
+}
+
+.hlv-archive-done {
+  font-size: 0.72rem;
+  padding: 2px 8px;
+}
+
+.hlv-archive-done-note {
+  font-size: 0.7rem;
+}
+
+.hlv-archive-done-note.ok {
+  color: var(--color-success);
+}
+
+.hlv-archive-done-note.err {
+  color: var(--color-warning);
+}
+
 .hlv-pick-count {
   white-space: nowrap;
 }
