@@ -6477,34 +6477,34 @@ function Page() {
       });
     }
 
-    // The bulk action only exists for a selected board: with no board there
-    // is no scope to archive, so the bar is not drawn at all. It sits under
-    // the task list, right above the pick bar.
-    var archiveDoneBar = board
-      ? el(
-          "div",
-          { className: "hlv-archive-done-bar" },
-          el(
-            "button",
-            {
-              type: "button",
-              className: "hlv-btn hlv-archive-done",
-              disabled: archiveDoneBusy,
-              title: "отправить все задачи статуса done в архив выбранной доски",
-              "data-archive-done": board,
-              onClick: archiveDoneForBoard,
-            },
-            archiveDoneBusy ? "архивирую…" : "Done -> Archive"
-          ),
-          archiveDoneNote.text
-            ? el(
-                "span",
-                { className: "hlv-archive-done-note " + archiveDoneNote.kind },
-                archiveDoneNote.text
-              )
-            : null
-        )
-      : null;
+    // «Done -> Archive» видна при любом выборе доски: без выбранной доски
+    // кнопка применяется ко всем done-карточкам всех досок, с выбранной —
+    // только к её done-карточкам. Стоит под списком задач, над pick bar.
+    var archiveDoneBar = el(
+      "div",
+      { className: "hlv-archive-done-bar" },
+      el(
+        "button",
+        {
+          type: "button",
+          className: "hlv-btn hlv-archive-done",
+          disabled: archiveDoneBusy,
+          title: board
+            ? "отправить все задачи статуса done в архив выбранной доски"
+            : "отправить все задачи статуса done в архив всех досок",
+          "data-archive-done": board,
+          onClick: archiveDoneForBoard,
+        },
+        archiveDoneBusy ? "архивирую…" : "Done -> Archive"
+      ),
+      archiveDoneNote.text
+        ? el(
+            "span",
+            { className: "hlv-archive-done-note " + archiveDoneNote.kind },
+            archiveDoneNote.text
+          )
+        : null
+    );
 
     var pickBar = el(
       "div",

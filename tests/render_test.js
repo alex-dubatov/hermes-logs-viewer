@@ -859,8 +859,14 @@ const TEST_ASSIGNEE = "default";
     let madeA = null;
     let madeB = null;
     try {
-      check("без выбранной доски кнопки Done -> Archive нет",
-        !$(".hlv-archive-done") && !$(".hlv-archive-done-bar"));
+      const noBoardArchiveBtn = $(".hlv-archive-done");
+      check("без выбранной доски кнопка Done -> Archive видна",
+        !!noBoardArchiveBtn && !!$(".hlv-archive-done-bar") &&
+          (noBoardArchiveBtn.textContent || "").trim() === "Done -> Archive" &&
+          noBoardArchiveBtn.getAttribute("data-archive-done") === "",
+        noBoardArchiveBtn
+          ? "data-archive-done=" + noBoardArchiveBtn.getAttribute("data-archive-done")
+          : "кнопки нет");
 
       const cA = await fetchJSON("/api/plugins/kanban/boards", {
         method: "POST",
@@ -1087,8 +1093,14 @@ const TEST_ASSIGNEE = "default";
         if (activeTab) {
           click(activeTab);
           await sleep(500);
-          check("после снятия выбора доски кнопка Done -> Archive исчезает",
-            !$(".hlv-archive-done") && !$(".hlv-archive-done-bar"));
+          const noBoardAgain = $(".hlv-archive-done");
+          check("после снятия выбора доски кнопка Done -> Archive остаётся видимой",
+            !!noBoardAgain && !!$(".hlv-archive-done-bar") &&
+              (noBoardAgain.textContent || "").trim() === "Done -> Archive" &&
+              noBoardAgain.getAttribute("data-archive-done") === "",
+            noBoardAgain
+              ? "data-archive-done=" + noBoardAgain.getAttribute("data-archive-done")
+              : "кнопки нет");
         }
       }
     } finally {
