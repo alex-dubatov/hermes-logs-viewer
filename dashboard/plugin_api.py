@@ -128,6 +128,37 @@ Endpoints:
      names only boards that actually had done cards; ``ids`` is their flat
      list. Idempotent, and the per-board route keeps its own scoping.
 
+  PATCH /boards/{slug}                body: {name?, description?, icon?, color?,
+                                              default_workdir?, project_id?}
+        -> {"board": <board metadata, annotated>}
+     Update a board's settings in its ``board.json``.
+
+     WHY THIS ROUTE EXISTS: the bundled ``PATCH /api/plugins/kanban/boards/{slug}``
+     silently drops unsupported keys (pydantic's default ``extra="ignore"``):
+     ``{"slug": "hacked", "archived": true, "bogus": 1}`` answers 200 and
+     changes nothing, so a caller cannot tell whether its edit was applied.
+     This route accepts exactly the six editable fields — the same allowlist
+     as the core — and REJECTS every other key with 422 (``extra="forbid"``),
+     naming the offending field. The read-only attributes ``slug``,
+     ``created_at``, ``archived``, ``db_path``, ``is_current``, ``counts``,
+     ``total``, ``default_workspace_kind`` and ``project_name`` therefore can
+     never be set here.
+
+     Semantics match the core: omitted or ``null`` = unchanged; ``""`` clears
+     ``description`` / ``icon`` / ``color`` / ``default_workdir`` /
+     ``project_id``; a blank ``name`` falls back to the title-cased slug.
+     ``default_workdir`` must be an absolute existing directory (stored
+     resolved, ``~`` expanded); ``project_id`` is resolved by id then
+     lowercased slug against this profile's ``projects.db`` and stored as the
+     project id; when a project is bound and ``default_workdir`` was omitted,
+     the project's ``primary_path`` is mirrored into it (explicit
+     ``default_workdir`` wins). Unknown keys already in ``board.json`` are
+     preserved, ``created_at`` is set once, and the file is written atomically
+     (temp file + ``os.replace``). 400 on a malformed slug or invalid
+     workdir/project, 404 on an unknown or archived board, 422 on a wrong
+     type or an unsupported field, 500 when the metadata file cannot be
+     read/written.
+
   POST /tasks/{task_id}/kill-worker?board=default
         -> {"ok": true, "task_id", "board", "killed": [pid…],
             "claim_released": bool, "status": "blocked", "message"}
@@ -248,7 +279,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 router = APIRouter()
 
@@ -267,7 +298,7 @@ _STATUS_ORDER = {
 # anything, and "what finished most recently" is the useful reading.
 _CLOSED_STATUSES = frozenset({"done", "archived"})
 
-_BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TASK_ID_RE = re.compile(r"^t_[A-Za-z0-9_-]+$")
 
 
@@ -1543,6 +1574,246 @@ async def archive_done_all_boards():
             "ids": ids,
             "by_board": by_board,
         }
+
+    return await asyncio.to_thread(_run)
+
+
+# --- Board settings: the strict update route --------------------------------
+
+# Boards are directories with a ``board.json`` metadata file, not rows in a
+# table (there is no ``boards`` table in kanban.db). The bundled kanban plugin
+# already has ``PATCH /api/plugins/kanban/boards/{slug}``, but its request model
+# inherits pydantic's default ``extra="ignore"``: unsupported keys (``slug``,
+# ``archived``, ``created_at``, ``db_path``, arbitrary junk) come back 200 and
+# are silently dropped. This route accepts the SAME six editable fields and
+# rejects everything else, so the settings pane can tell the operator that a
+# change really happened instead of assuming it did.
+
+class BoardUpdateBody(BaseModel):
+    """The six editable board fields; any other key is a 422."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = None
+    description: Optional[str] = None
+    icon: Optional[str] = None
+    color: Optional[str] = None
+    default_workdir: Optional[str] = None
+    project_id: Optional[str] = None
+
+
+def _default_board_display_name(slug: str) -> str:
+    """``atm10-server`` -> ``Atm10 Server`` (same rule as the core boards)."""
+    return " ".join(
+        part.capitalize() for part in slug.replace("_", "-").split("-") if part
+    ) or slug
+
+
+def _board_metadata_path(slug: str) -> Path:
+    return _kanban_root() / "kanban" / "boards" / slug / "board.json"
+
+
+def _board_meta_defaults(slug: str) -> dict:
+    return {
+        "slug": slug,
+        "name": _default_board_display_name(slug),
+        "description": "",
+        "icon": "",
+        "color": "",
+        "default_workdir": None,
+        "project_id": None,
+        "created_at": None,
+        "archived": False,
+    }
+
+
+def _read_board_meta(slug: str) -> dict:
+    """``board.json`` merged over defaults; the directory name is the identity.
+
+    Raises ``OSError`` / ``ValueError`` for an unreadable or non-object file —
+    the route answers 500 instead of silently rewriting someone's metadata.
+    """
+    meta = _board_meta_defaults(slug)
+    path = _board_metadata_path(slug)
+    if path.exists():
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"board.json is not a JSON object: {path}")
+        meta.update(raw)
+    meta["slug"] = slug
+    return meta
+
+
+def _write_board_meta(slug: str, meta: dict) -> dict:
+    """Write ``board.json`` atomically (temp file in the same dir + replace)."""
+    if not meta.get("created_at"):
+        meta["created_at"] = int(time.time())
+    meta.pop("db_path", None)  # derived on read, never persisted
+    meta["slug"] = slug
+    path = _board_metadata_path(slug)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return meta
+
+
+def _validate_board_workdir(raw: str) -> str:
+    """Absolute, existing directory -> resolved string; ValueError otherwise."""
+    requested = Path(raw).expanduser()
+    if not requested.is_absolute():
+        raise ValueError("Project directory must be an absolute path.")
+    if not requested.is_dir():
+        raise ValueError("Project directory must be an existing directory.")
+    return str(requested.resolve())
+
+
+def _resolve_project_ref(ref: str) -> Optional[dict]:
+    """Resolve a project id (exact) or slug (lowercased) in this profile's
+    ``projects.db``; ``None`` when the store or the project is missing.
+
+    Mirrors ``hermes_cli.projects_db.get_project`` without importing the CLI —
+    this module stays hermes_cli-free so the standalone tests can run it.
+    """
+    db_path = _projects_db_path()
+    if not db_path.exists():
+        return None
+    try:
+        con = _ro_connect(db_path)
+    except sqlite3.Error:
+        return None
+    try:
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(projects)")}
+        if not cols:
+            return None
+        primary_expr = "primary_path" if "primary_path" in cols else "NULL"
+        row = con.execute(
+            f"SELECT id, name, {primary_expr} AS primary_path FROM projects WHERE id = ?",
+            (ref,),
+        ).fetchone()
+        if row is None:
+            row = con.execute(
+                f"SELECT id, name, {primary_expr} AS primary_path FROM projects WHERE slug = ?",
+                (ref.lower(),),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "name": row["name"] or row["id"],
+        "primary_path": row["primary_path"] or None,
+    }
+
+
+def _annotate_board_meta(slug: str, meta: dict) -> dict:
+    """Add the read-side annotations the bundled ``GET /boards`` carries that
+    this plugin can compute without hermes_cli."""
+    out = dict(meta)
+    out["slug"] = slug
+    out["db_path"] = str(_board_db_path(slug))
+    workdir = str(out.get("default_workdir") or "").strip()
+    out["default_workspace_kind"] = (
+        "scratch" if not workdir
+        else ("worktree" if _primary_is_repo(workdir) else "dir")
+    )
+    proj = _resolve_project_ref(out["project_id"]) if out.get("project_id") else None
+    out["project_name"] = proj["name"] if proj else None
+    return out
+
+
+@router.patch("/boards/{slug}")
+async def update_board_settings(slug: str, payload: BoardUpdateBody):
+    """Update a board's editable settings in its ``board.json``.
+
+    Strict counterpart of the bundled ``PATCH /boards/{slug}``: only the six
+    editable fields are accepted (any other key is a 422 from
+    ``BoardUpdateBody``), values are validated like the core does, and the
+    file is written atomically. Every supplied field is validated BEFORE the
+    file is touched, so a bad workdir does not leave a half-applied rename.
+    """
+    def _run():
+        def _err(msg: str, status: int):
+            # The plugin's own routes answer {"error": ...}; the core's answer
+            # {"detail": ...}. Ship both so either reader finds the message.
+            return JSONResponse({"error": msg, "detail": msg}, status_code=status)
+
+        try:
+            norm = _normalize_board(slug)
+        except ValueError as e:
+            return _err(str(e), 400)
+
+        path = _board_metadata_path(norm)
+        if norm != "default" and not path.exists():
+            return _err(f"board {slug!r} does not exist", 404)
+        try:
+            meta = _read_board_meta(norm)
+        except (OSError, ValueError) as e:
+            return _err(f"cannot read board metadata: {e}", 500)
+        if meta.get("archived") is True:
+            return _err(f"board {slug!r} is archived", 404)
+
+        # --- validate every supplied field before touching the file -------
+        workdir: Optional[str] = None
+        if payload.default_workdir is not None:
+            raw = payload.default_workdir.strip()
+            if raw:
+                try:
+                    workdir = _validate_board_workdir(raw)
+                except ValueError as e:
+                    return _err(str(e), 400)
+            else:
+                workdir = None  # explicit "" clears
+
+        project_id: Optional[str] = None
+        mirrored_workdir: Optional[str] = None
+        if payload.project_id is not None:
+            ref = payload.project_id.strip()
+            if ref:
+                proj = _resolve_project_ref(ref)
+                if proj is None:
+                    return _err(f"project {ref!r} does not exist", 400)
+                project_id = proj["id"]
+                # Like the core: a project's primary path becomes the board
+                # workdir only when the caller did NOT mention workdir.
+                if payload.default_workdir is None and proj["primary_path"]:
+                    mirrored_workdir = proj["primary_path"]
+            else:
+                project_id = None  # explicit "" clears; workdir stays as is
+
+        # --- apply --------------------------------------------------------
+        if payload.name is not None:
+            meta["name"] = str(payload.name).strip() or _default_board_display_name(norm)
+        if payload.description is not None:
+            meta["description"] = str(payload.description)
+        if payload.icon is not None:
+            meta["icon"] = str(payload.icon)
+        if payload.color is not None:
+            meta["color"] = str(payload.color)
+        if payload.default_workdir is not None:
+            meta["default_workdir"] = workdir
+        if payload.project_id is not None:
+            meta["project_id"] = project_id
+            if mirrored_workdir is not None:
+                meta["default_workdir"] = mirrored_workdir
+
+        try:
+            meta = _write_board_meta(norm, meta)
+        except OSError as e:
+            return _err(f"cannot write board metadata: {e}", 500)
+        return {"board": _annotate_board_meta(norm, meta)}
 
     return await asyncio.to_thread(_run)
 
