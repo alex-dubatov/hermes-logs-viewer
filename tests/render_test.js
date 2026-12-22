@@ -2033,23 +2033,39 @@ const TEST_ASSIGNEE = "default";
       // ENVELOPE (a JSON object carrying output/content/stdout… with every
       // newline still spelled "\n"). Only a complete JSON object with one of
       // those payload keys counts — a clipped or arbitrary payload does not.
+      //
+      // Same payload keys as `_PAYLOAD_KEYS` in dashboard/plugin_api.py: the
+      // route unwraps exactly these, so anything else is honest tool output.
+      const PAYLOAD_KEYS = ["output", "content", "text", "result", "stdout", "stderr",
+        "matches_text", "body", "data", "message", "error"];
       const envelopeLike = (s) => {
         const t = (s || "").trim();
         if (!t || t.indexOf("\\n") === -1 || t.indexOf("\n") !== -1) return false;
         try {
           const parsed = JSON.parse(t);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-          return ["output", "content", "text", "result", "stdout", "stderr",
-            "matches_text", "body", "data", "message", "error"]
-            .some((k) => Object.prototype.hasOwnProperty.call(parsed, k));
+          return PAYLOAD_KEYS.some((k) => Object.prototype.hasOwnProperty.call(parsed, k));
         } catch (e) {
           return false;
         }
       };
+      // The second check is NOT a copy of the first: it catches an envelope
+      // shown verbatim in the pane even when it does not parse (the store
+      // clipped the row, so `_readable_text` fell back to returning `raw` as
+      // is). Same shape as the route's unwrapping rule — starts with `{"` and
+      // names a payload key in the prefix before the first escaped newline —
+      // so honest JSON without those keys stays clean.
+      const escapedEnvelope = (s) => {
+        const t = (s || "").trim();
+        if (!t || t.indexOf('{"') !== 0) return false;
+        if (t.indexOf("\\n") === -1 || t.indexOf("\n") !== -1) return false;
+        const head = t.slice(0, t.indexOf("\\n"));
+        return PAYLOAD_KEYS.some((k) => new RegExp('"' + k + '"\\s*:').test(head));
+      };
       const envelopes = trToolTexts.filter(envelopeLike).length;
       check("JSON-обёртка tool-результата развёрнута", envelopes === 0,
         "tool-сообщений с обёрткой: " + envelopes);
-      const fullyEscaped = trToolTexts.filter(envelopeLike).length;
+      const fullyEscaped = trToolTexts.filter(escapedEnvelope).length;
       check("нет текста, целиком экранированного в \\n", fullyEscaped === 0,
         "tool-сообщений без настоящих переводов строки: " + fullyEscaped);
       // Which MODEL each step ran on: the route puts it on every message the
