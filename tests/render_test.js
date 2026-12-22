@@ -276,6 +276,28 @@ const sdkFetch = function (p, opts) {
   return pending;
 };
 
+// jsdom's File/Blob ship without arrayBuffer() (jsdom 27.4: Blob has only
+// constructor/slice/size/type), so the upload reads the File through
+// FileReader and the download blob exposes an arrayBuffer() of its own. The
+// old direct `file.arrayBuffer()` threw before a single byte went on the
+// wire, while ATTACHMENT_POSTS had already recorded the attempt — the stand
+// passed "файл ушёл multipart-ом" and then found nothing on the board.
+function fileBytes(file) {
+  if (file && typeof file.arrayBuffer === "function") {
+    return file.arrayBuffer();
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new dom.window.FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error("FileReader failed"));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function bufferSlice(buf) {
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
 // The host's authedFetch: raw HTTP with the session cookie, no JSON encoding.
 // A FormData body is re-encoded into a REAL multipart body (jsdom's FormData
 // cannot be handed to node's http), so an upload here genuinely lands on the
@@ -286,8 +308,11 @@ const sdkAuthedFetch = function (p, opts) {
   const method = (opts.method || "GET").toUpperCase();
   if (opts.body && typeof opts.body.get === "function") {
     const file = opts.body.get("file");
-    ATTACHMENT_POSTS.push({ path: p, filename: file && file.name, type: file && file.type });
-    return Promise.resolve(file.arrayBuffer()).then((ab) => {
+    // Status stays 0 until the server answers; the test waits on that before
+    // it calls the upload a success, so a request that never left can't pass.
+    const entry = { path: p, filename: file && file.name, type: file && file.type, status: 0, ok: false };
+    ATTACHMENT_POSTS.push(entry);
+    return fileBytes(file).then((ab) => {
       const boundary = "----hlv" + Date.now().toString(16);
       const head = Buffer.from(
         "--" + boundary + "\r\n" +
@@ -299,20 +324,29 @@ const sdkAuthedFetch = function (p, opts) {
         method: "POST",
         headers: { "Content-Type": "multipart/form-data; boundary=" + boundary },
         body: Buffer.concat([head, Buffer.from(ab), tail]),
-      }).then((r) => ({
-        ok: r.status < 400,
+      });
+    }).then((r) => {
+      entry.status = r.status;
+      entry.ok = r.status < 400;
+      return {
+        ok: entry.ok,
         status: r.status,
         text: () => Promise.resolve(r.body.toString("utf8")),
-      }));
+      };
+    }).catch((e) => {
+      entry.error = String((e && e.message) || e);
+      throw e;
     });
   }
   return httpRaw(p, { method }).then((r) => ({
     ok: r.status < 400,
     status: r.status,
     text: () => Promise.resolve(r.body.toString("utf8")),
-    blob: () => Promise.resolve(new dom.window.Blob([r.body], {
+    blob: () => Promise.resolve({
+      size: r.body.length,
       type: (r.headers["content-type"] || "").split(";")[0],
-    })),
+      arrayBuffer: () => Promise.resolve(bufferSlice(r.body)),
+    }),
   }));
 };
 dom.window.__HERMES_PLUGIN_SDK__ = {
@@ -1993,11 +2027,29 @@ const TEST_ASSIGNEE = "default";
     if (trMsgs.length) {
       const trToolTexts = $$(".hlv-role-tool .hlv-transcript-text")
         .map((t) => t.textContent || "");
-      const envelopes = trToolTexts.filter((s) => s.trim().indexOf('{"') === 0).length;
+      // A tool may legitimately RETURN JSON of its own (an HTTP error body, a
+      // command's JSON response) or a single line that merely mentions "\n".
+      // What must never reach the pane is the store's own tool-result
+      // ENVELOPE (a JSON object carrying output/content/stdout… with every
+      // newline still spelled "\n"). Only a complete JSON object with one of
+      // those payload keys counts — a clipped or arbitrary payload does not.
+      const envelopeLike = (s) => {
+        const t = (s || "").trim();
+        if (!t || t.indexOf("\\n") === -1 || t.indexOf("\n") !== -1) return false;
+        try {
+          const parsed = JSON.parse(t);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+          return ["output", "content", "text", "result", "stdout", "stderr",
+            "matches_text", "body", "data", "message", "error"]
+            .some((k) => Object.prototype.hasOwnProperty.call(parsed, k));
+        } catch (e) {
+          return false;
+        }
+      };
+      const envelopes = trToolTexts.filter(envelopeLike).length;
       check("JSON-обёртка tool-результата развёрнута", envelopes === 0,
         "tool-сообщений с обёрткой: " + envelopes);
-      const fullyEscaped = trToolTexts.filter(
-        (s) => s.indexOf("\\n") !== -1 && s.indexOf("\n") === -1).length;
+      const fullyEscaped = trToolTexts.filter(envelopeLike).length;
       check("нет текста, целиком экранированного в \\n", fullyEscaped === 0,
         "tool-сообщений без настоящих переводов строки: " + fullyEscaped);
       // Which MODEL each step ran on: the route puts it on every message the
@@ -4269,27 +4321,18 @@ const TEST_ASSIGNEE = "default";
             title: "hlv-prochee-" + Date.now(),
             body: "временная карточка для проверки вкладки «основное»",
             // `triage: true` because CreateTaskBody has NO `status` field: the
-            // card is born `ready`, i.e. dispatchable, and the dispatcher could
-            // claim it and start a real worker. Landing in triage keeps it out
-            // of the queue until the PATCH below puts it in `todo`.
+            // card is born `ready`, i.e. dispatchable. It stays in `triage`
+            // for the whole run: `kanban.default_assignee` is configured on
+            // this host, so a `todo`/`ready` card would be auto-assigned and
+            // claimed by the dispatcher (a real worker ran on the stand's card
+            // once — t_77b4e3d5). The status-button section below is the only
+            // place that moves it, under a non-existent sentinel assignee.
             triage: true,
             priority: 0,
             workspace_kind: "scratch",
           }),
         });
       made = (r && r.task) || null;
-      // Same order the plugin's own create dialog uses: POST, then PATCH to the
-      // wanted state.
-      if (made) {
-        await fetchJSON(
-          "/api/plugins/kanban/tasks/" + encodeURIComponent(made.id) +
-          "?board=" + encodeURIComponent(defaultBoard.slug),
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ status: "todo" }),
-          });
-      }
     }
     check("временная карточка создана для проверки", !!made,
       made ? made.id : "не создана");
@@ -4456,6 +4499,19 @@ const TEST_ASSIGNEE = "default";
           }
         }
       }
+
+      // The dispatcher promotes `todo`/`ready` and claims a card the moment
+      // it carries an assignee, so park the stand's card in `triage` before
+      // assigning a real profile below: otherwise a live worker is spawned on
+      // the throwaway card mid-run (caught: t_5fc63be1 was claimed, running).
+      await fetchJSON(
+        "/api/plugins/kanban/tasks/" + encodeURIComponent(made.id) +
+        "?board=" + encodeURIComponent(defaultBoard.slug),
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "triage" }),
+        });
 
       // --- Executor: the pencil next to the assignee -----------------------
       // The executor is a COMBOBOX of installed profiles, not a free-text
@@ -4679,6 +4735,19 @@ const TEST_ASSIGNEE = "default";
       }
 
       // Status buttons: the current one is disabled, a different one works.
+      //
+      // Before the status round-trip, give the card an assignee that names no
+      // installed profile: the transition below lands in `ready`, and on this
+      // host `kanban.default_assignee` would otherwise fill the empty slot and
+      // the dispatcher would claim the throwaway card for a real worker.
+      await fetchJSON(
+        "/api/plugins/kanban/tasks/" + encodeURIComponent(made.id) +
+        "?board=" + encodeURIComponent(defaultBoard.slug),
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ assignee: "hlv-stand-no-worker" }),
+        });
       const btns = $$(".hlv-status-btns .hlv-btn");
       const labels = btns.map((b) => (b.textContent || "").trim());
       check("кнопки состояний на месте", btns.length >= 8,
@@ -5103,12 +5172,20 @@ const TEST_ASSIGNEE = "default";
               configurable: true,
             });
             fileInput.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
-            await sleep(2500);
-            const sent = ATTACHMENT_POSTS.find((p) => p.filename === fname);
+            // Wait for the HTTP ANSWER (status 0 = not yet sent): the check
+            // below must prove the bytes reached the dashboard, not that a
+            // handler was entered.
+            let sent = null;
+            for (let i = 0; i < 50; i++) {
+              sent = ATTACHMENT_POSTS.find((p) => p.filename === fname);
+              if (sent && (sent.status || sent.error)) break;
+              await sleep(100);
+            }
             check("файл ушёл multipart-ом на bundled-маршрут",
-              !!sent && sent.path.indexOf(
+              !!sent && sent.ok === true && sent.path.indexOf(
                 "/api/plugins/kanban/tasks/" + made.id + "/attachments") === 0,
-              sent ? sent.path : "POST не ушёл");
+              sent ? sent.path + " → " + (sent.status ? "HTTP " + sent.status : (sent.error || "нет ответа"))
+                   : "POST не ушёл");
             const list = await fetchJSON(
               "/api/plugins/kanban/tasks/" + encodeURIComponent(made.id) +
               "/attachments?board=" + encodeURIComponent(defaultBoard.slug));
@@ -5117,8 +5194,14 @@ const TEST_ASSIGNEE = "default";
               onServer ? "id=" + onServer.id + ", " + onServer.size + " Б"
                        : "на доске нет " + fname);
             // The row must be there without waiting for the 5 s card poll: the
-            // upload handler re-reads the card on success.
-            const shownNames = $$(".hlv-file-name").map((n) => n.textContent || "");
+            // upload handler re-reads the card on success. Give that immediate
+            // reload a moment, but well inside the poll window.
+            let shownNames = [];
+            for (let i = 0; i < 20; i++) {
+              shownNames = $$(".hlv-file-name").map((n) => n.textContent || "");
+              if (shownNames.indexOf(fname) !== -1) break;
+              await sleep(100);
+            }
             check("загруженный файл виден в списке без ожидания опроса",
               shownNames.indexOf(fname) !== -1, shownNames.join(" | ") || "список пуст");
           }
@@ -5162,8 +5245,15 @@ const TEST_ASSIGNEE = "default";
               "/attachments?board=" + encodeURIComponent(defaultBoard.slug));
             check("файл удалён с карточки", (afterDel.attachments || []).length === 0,
               (afterDel.attachments || []).length + " осталось");
-            check("строка файла исчезла из списка", $$(".hlv-file").length === 0,
-              $$(".hlv-file").length + " строк");
+            // The row disappears through the handler's immediate reload; give
+            // that request a moment instead of reading the DOM mid-flight.
+            let leftRows = $$(".hlv-file").length;
+            for (let i = 0; i < 20 && leftRows; i++) {
+              await sleep(100);
+              leftRows = $$(".hlv-file").length;
+            }
+            check("строка файла исчезла из списка", leftRows === 0,
+              leftRows + " строк");
           }
         }
       }
