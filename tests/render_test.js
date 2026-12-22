@@ -39,6 +39,63 @@ const PLUGIN = process.argv[2] ||
   path.join(__dirname, "..", "dashboard", "dist", "index.js");
 const CREDS = "/tmp/hlv.cookies";
 const ORIGIN = "http://127.0.0.1:9119";
+const KANBAN_BOARDS_DIR = path.join(os.homedir(), ".hermes", "kanban", "boards");
+
+// Throwaway boards created by this run, by slug. Their directories are removed
+// both in the owning section's finally and once more before the run exits (and
+// before any UI poller can recreate one after a delete).
+const THROWAWAY_BOARD_SLUGS = [];
+
+// Remove a board directory. Returns true when the directory is really gone.
+function removeBoardDir(slug) {
+  const dir = path.join(KANBAN_BOARDS_DIR, slug);
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort */ }
+  return !fs.existsSync(dir);
+}
+
+// Read-only task count from a board DB, or null when it cannot be read.
+function boardTaskCount(dbPath) {
+  let db = null;
+  try {
+    const { DatabaseSync } = require("node:sqlite");
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db.prepare("SELECT COUNT(*) AS n FROM tasks").get();
+    return row ? Number(row.n) : null;
+  } catch (e) {
+    return null;
+  } finally {
+    if (db) { try { db.close(); } catch (e) { /* ignore */ } }
+  }
+}
+
+// A deleted throwaway board can leave an empty husk directory behind: the live
+// dashboard's poller hits `/tasks/{id}?board=<slug>` (or another board-scoped
+// route) while `DELETE` is removing it, and `kanban_db.init_db` recreates
+// `kanban.db` + its WAL sidecars in the directory that was just removed. The
+// husk has no board.json (so list_boards ignores it) but still holds a DB, so
+// the plugin's `/tasks/all` keeps reading it. Sweep them at the start of a run
+// when they are older than an hour and provably empty (tasks=0). A live board
+// always carries board.json and is never touched.
+function sweepStaleHusks(now = Date.now()) {
+  let entries;
+  try { entries = fs.readdirSync(KANBAN_BOARDS_DIR); } catch (e) { return []; }
+  const removed = [];
+  for (const name of entries) {
+    if (!/^hlv-done-[ab]-\d+$/.test(name)) continue;
+    const dir = path.join(KANBAN_BOARDS_DIR, name);
+    let st;
+    try { st = fs.lstatSync(dir); } catch (e) { continue; }
+    if (!st.isDirectory() || st.isSymbolicLink()) continue;
+    if (fs.existsSync(path.join(dir, "board.json"))) continue;
+    const stamp = Number(name.slice(name.lastIndexOf("-") + 1));
+    if (!Number.isFinite(stamp) || now - stamp <= 60 * 60 * 1000) continue;
+    const dbPath = path.join(dir, "kanban.db");
+    if (!fs.existsSync(dbPath)) continue;
+    if (boardTaskCount(dbPath) !== 0) continue;
+    if (removeBoardDir(name)) removed.push(name);
+  }
+  return removed;
+}
 
 function cookieHeader() {
   // curl's jar marks HttpOnly entries with a leading '#HttpOnly_', which is a
@@ -461,6 +518,13 @@ async function noteClaim(taskId, boardSlug) {
 const TEST_ASSIGNEE = "default";
 
 (async () => {
+  // --- 0. stale husk sweep ------------------------------------------------
+  // Clear empty `hlv-done-*-*` leftovers from earlier runs (see sweepStaleHusks).
+  const sweptHusks = sweepStaleHusks();
+  if (sweptHusks.length) {
+    console.log("sweep: удалены старые husk-доски: " + sweptHusks.join(", "));
+  }
+
   // Let the first poll cycle land (task list is on a 2s tick, boards fire once).
   await sleep(2500);
   const doc2 = doc;
@@ -1113,6 +1177,7 @@ const TEST_ASSIGNEE = "default";
       if (activeTemp) { click(activeTemp); await sleep(400); }
       // Remove the throwaway board's tombstone (or live dir on failure) and its
       // archived copy. A real board is never matched: slug is unique.
+      THROWAWAY_BOARD_SLUGS.push(slug);
       try {
         await fetchJSON(
           "/api/plugins/kanban/boards/" + encodeURIComponent(slug) + "?delete=true",
@@ -1144,6 +1209,12 @@ const TEST_ASSIGNEE = "default";
   {
     const slugA = "hlv-done-a-" + Date.now();
     const slugB = "hlv-done-b-" + Date.now();
+    // Every card seeded on the throwaway boards, so the finally cleanup can
+    // move the UI selection to a REAL card before deleting them.
+    const SECOND_TEST_CARD_IDS = [
+      "t_adone1", "t_adone2", "t_atri1", "t_adone3", "t_adone4",
+      "t_bdone1", "t_bdone2",
+    ];
     const nameA = "HLV Done Archive A " + Date.now();
     const nameB = "HLV Done Archive B " + Date.now();
     const KANBAN_BOARDS = path.join(os.homedir(), ".hermes", "kanban", "boards");
@@ -1530,14 +1601,38 @@ const TEST_ASSIGNEE = "default";
     } finally {
       ARCHIVE_DONE_REPLY = null;
       dom.window.confirm = realConfirm;
+      // Move the selection off the throwaway boards BEFORE deleting them.
+      // While their card is selected the plugin polls `/tasks/{id}?board=A`
+      // (and transcript/comments/log with the same board) every 1-5 s; a poll
+      // that reaches the dashboard during DELETE makes `kanban_db.init_db`
+      // recreate `boards/<slug>/kanban.db` right after the directory was
+      // removed — the husk that used to survive the run. Selecting a real
+      // card first stops those pollers (React clears the old intervals).
+      const realRow = $$(".hlv-row").find((r) => {
+        const id = r.getAttribute("data-task-id") || "";
+        return !!id && SECOND_TEST_CARD_IDS.indexOf(id) === -1;
+      });
+      if (realRow) {
+        click(realRow);
+        await sleep(800);
+      }
       for (const slug of [slugA, slugB]) {
+        THROWAWAY_BOARD_SLUGS.push(slug);
         try {
           await fetchJSON(
             "/api/plugins/kanban/boards/" + encodeURIComponent(slug) + "?delete=true",
             { method: "DELETE" });
         } catch (e) { /* already gone */ }
-        try { fs.rmSync(path.join(KANBAN_BOARDS, slug), { recursive: true, force: true }); }
-        catch (e) { /* nothing to remove */ }
+        removeBoardDir(slug);
+      }
+      // Belt and braces for a request that was already in flight at DELETE
+      // time: re-check after a poll tick and remove a husk again if one landed.
+      await sleep(1500);
+      for (const slug of [slugA, slugB]) {
+        if (fs.existsSync(path.join(KANBAN_BOARDS_DIR, slug))) {
+          await sleep(1500);
+          removeBoardDir(slug);
+        }
       }
     }
   }
@@ -5106,6 +5201,18 @@ const TEST_ASSIGNEE = "default";
       ? "забраны: " + CLAIMED_CARDS.map((c) => c.id + "(" + c.status + ")").join(", ")
       : CREATED_CARDS.length + " карточек создано, ни одна не забрана"
   );
+
+  // Belt and braces: once the run's UI is on a real board, drop any directory
+  // of a throwaway board this run created that survived a race above. Only
+  // this run's own slugs are touched here (older husks are the age-gated
+  // start-of-run sweep's business).
+  for (const slug of THROWAWAY_BOARD_SLUGS) removeBoardDir(slug);
+  const leftoverSlugs = THROWAWAY_BOARD_SLUGS.filter((slug) =>
+    fs.existsSync(path.join(KANBAN_BOARDS_DIR, slug)));
+  check("одноразовые доски стенда не оставили husk-каталогов",
+    leftoverSlugs.length === 0,
+    leftoverSlugs.length ? "остались: " + leftoverSlugs.join(", ")
+      : THROWAWAY_BOARD_SLUGS.length + " удалено");
 
   const failed = results.filter((r) => !r.ok);
   console.log("\n=== " + (results.length - failed.length) + "/" + results.length + " checks passed ===");
