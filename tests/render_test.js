@@ -152,6 +152,10 @@ const POSTS = [];
 // is the one write whose URL carries the comment id, and asserting it is how
 // the stand knows the click went to the right row.
 const DELETES = [];
+// Every PATCH the plugin makes, with its parsed body: the board settings form
+// must send ONLY changed supported fields to the strict own route, so the
+// payload itself is what the tests assert on.
+const PATCHES = [];
 // One-shot rewrite of the worker block of `/tasks/all`. The case the operator
 // asked to see — a worker still finishing a card that already left `running` —
 // cannot be produced on demand on a live board (it needs a real process that
@@ -180,6 +184,10 @@ const sdkFetch = function (p, opts) {
     POSTS.push({ path: p, body: parsed });
   } else if (verb === "DELETE") {
     DELETES.push({ path: p });
+  } else if (verb === "PATCH") {
+    let parsed = null;
+    try { parsed = JSON.parse(opts.body); } catch (e) { parsed = null; }
+    PATCHES.push({ path: p, body: parsed });
   }
   if (KILL_REPLY && /\/tasks\/[^/]+\/kill-worker(\?|$)/.test(p)) {
     const reply = KILL_REPLY;
@@ -591,22 +599,31 @@ const TEST_ASSIGNEE = "default";
               .getAttribute("aria-pressed") === "true");
           const settingText = (key) => {
             const row = doc.querySelector('[data-board-setting="' + key + '"]');
-            return row ? (row.textContent || "") : "";
+            if (!row) return "";
+            // Editable rows hold a control (input / textarea / select): the
+            // textContent is the label and hint, the VALUE is in the control.
+            const input = row.querySelector("[data-board-setting-input]");
+            if (input) return String(input.value == null ? "" : input.value);
+            return row.textContent || "";
           };
           check("в настройках видно название доски",
             settingText("name").indexOf(realBoard.name || realBoard.slug) !== -1,
             settingText("name"));
+          check("настройки: поле названия редактируемое, без отправленного изменения оно равно имени доски",
+            !!doc.querySelector('[data-board-setting-input="name"]') &&
+            doc.querySelector('[data-board-setting-input="name"]').value === (realBoard.name || ""),
+            String(doc.querySelector('[data-board-setting-input="name"]') && doc.querySelector('[data-board-setting-input="name"]').value));
           check("в настройках виден slug доски",
             settingText("slug").indexOf(realBoard.slug) !== -1, settingText("slug"));
           check("в настройках видно описание доски",
             realBoard.description
               ? settingText("description").indexOf(realBoard.description) !== -1
-              : settingText("description").indexOf("—") !== -1,
+              : settingText("description") === "",
             settingText("description").slice(0, 80));
           check("в настройках видна рабочая папка",
             realBoard.default_workdir
               ? settingText("workdir").indexOf(realBoard.default_workdir) !== -1
-              : settingText("workdir").indexOf("—") !== -1,
+              : settingText("workdir") === "",
             settingText("workdir").slice(0, 80));
           check("в настройках виден тип воркспейса по умолчанию",
             settingText("workspace_kind").indexOf(
@@ -715,7 +732,10 @@ const TEST_ASSIGNEE = "default";
           check("настройки временной доски открылись", !!tempPanel);
           const tempSettingText = (key) => {
             const row = doc.querySelector('[data-board-setting="' + key + '"]');
-            return row ? (row.textContent || "") : "";
+            if (!row) return "";
+            const input = row.querySelector("[data-board-setting-input]");
+            if (input) return String(input.value == null ? "" : input.value);
+            return row.textContent || "";
           };
           check("настройки показывают имя временной доски",
             tempSettingText("name").indexOf(boardName) !== -1,
@@ -726,6 +746,194 @@ const TEST_ASSIGNEE = "default";
           check("настройки показывают иконку и цвет временной доски",
             tempSettingText("icon").indexOf("🗃") !== -1 &&
             tempSettingText("color").indexOf("#4a90d9") !== -1);
+
+          // --- board settings form: what is editable, save, errors ---------
+          // Only the six supported fields get a control; everything the audit
+          // marked read-only stays a text row. Saving PATCHes the strict own
+          // route with ONLY the changed fields and re-renders from the answer;
+          // a refusal is shown inline and leaves the server untouched.
+          const controlOf = (key) => {
+            const row = doc.querySelector('[data-board-setting="' + key + '"]');
+            return row ? row.querySelector("input, textarea, select") : null;
+          };
+          const editableKeys = ["name", "description", "project", "workdir", "icon", "color"];
+          const readOnlyKeys = ["slug", "workspace_kind", "created", "current", "total", "counts", "db_path", "archived"];
+          check("редактируемые поля настроек — поля ввода",
+            editableKeys.every((k) => !!controlOf(k)),
+            editableKeys.map((k) => k + "=" + (controlOf(k) ? controlOf(k).tagName : "нет")).join(", "));
+          check("нередактируемые поля остаются без полей ввода",
+            readOnlyKeys.every((k) => {
+              const row = doc.querySelector('[data-board-setting="' + k + '"]');
+              return !!row && !row.querySelector("input, textarea, select");
+            }),
+            readOnlyKeys.filter((k) => controlOf(k)).join(", ") || "все без контролов");
+          check("в форме нет полей для slug/created_at/archived/db_path/counts",
+            !doc.querySelector('[data-board-setting-input="slug"]') &&
+            !doc.querySelector('[data-board-setting-input="created_at"]') &&
+            !doc.querySelector('[data-board-setting-input="archived"]') &&
+            !doc.querySelector('[data-board-setting-input="db_path"]') &&
+            !doc.querySelector('[data-board-setting-input="counts"]'));
+
+          const saveBtn = () => $(".hlv-board-save[data-board-save]");
+          const saveError = () => {
+            const n = $("[data-board-save-error]");
+            return n ? (n.textContent || "") : "";
+          };
+          const patchCallsFor = () => PATCHES.filter((x) =>
+            x.path === "/api/plugins/hermes-logs-viewer/boards/" + slug);
+          const boardOnServer = async () => {
+            const r = await fetchJSON("/api/plugins/kanban/boards");
+            return ((r && r.boards) || []).find((b) => b.slug === slug) || null;
+          };
+          const waitFor = async (fn, tries = 30, ms = 200) => {
+            for (let i = 0; i < tries; i++) {
+              if (await fn()) return true;
+              await sleep(ms);
+            }
+            return !!(await fn());
+          };
+          check("в форме настроек есть кнопки сохранения и сброса",
+            !!saveBtn() && !!$(".hlv-board-save-reset[data-board-reset]"));
+
+          // client-side validation: a blank name never leaves the browser
+          const sbName = doc.querySelector('[data-board-setting-input="name"]');
+          setInputValue(sbName, "   ");
+          await sleep(120);
+          click(saveBtn());
+          await sleep(250);
+          check("пустое имя доски — ошибка показана до отправки запроса",
+            saveError().indexOf("Название") !== -1 && patchCallsFor().length === 0,
+            saveError() || "ошибки нет");
+          setInputValue(sbName, boardName);
+          await sleep(120);
+          check("правка поля снимает показанную ошибку", saveError() === "",
+            saveError() || "ошибки нет");
+
+          // client-side validation: a relative workdir never leaves the browser
+          const sbWd = doc.querySelector('[data-board-setting-input="default_workdir"]');
+          setInputValue(sbWd, "relative/path");
+          await sleep(100);
+          click(saveBtn());
+          await sleep(250);
+          check("относительная рабочая папка — ошибка показана до отправки запроса",
+            saveError().indexOf("абсолютн") !== -1 && patchCallsFor().length === 0,
+            saveError() || "ошибки нет");
+          setInputValue(sbWd, "");
+          await sleep(120);
+
+          // success: change description/icon/color only
+          const sbDesc = doc.querySelector('[data-board-setting-input="description"]');
+          const sbIcon = doc.querySelector('[data-board-setting-input="icon"]');
+          const sbColor = doc.querySelector('[data-board-setting-input="color"]');
+          const newDesc = "новое описание из формы " + Date.now();
+          setInputValue(sbDesc, newDesc);
+          setInputValue(sbIcon, "🧪");
+          setInputValue(sbColor, "#123456");
+          await sleep(150);
+          click(saveBtn());
+          const savedFields = await waitFor(async () => {
+            const b = await boardOnServer();
+            return !!b && b.icon === "🧪" && b.color === "#123456";
+          });
+          const p1 = patchCallsFor()[0] || { body: null };
+          check("сохранение отправлено PATCH-ом на строгий маршрут плагина",
+            patchCallsFor().length === 1 &&
+            p1.path === "/api/plugins/hermes-logs-viewer/boards/" + slug,
+            patchCallsFor().map((x) => x.path).join(", ") || "нет PATCH");
+          check("в теле PATCH только изменённые поля (description/icon/color)",
+            !!p1.body && Object.keys(p1.body).sort().join(",") === "color,description,icon",
+            p1.body ? JSON.stringify(p1.body) : "нет тела");
+          check("сохранённые поля доехали до доски",
+            savedFields,
+            JSON.stringify(p1.body || {}));
+          const b1 = await boardOnServer();
+          check("на доске лежат новые описание, иконка и цвет",
+            !!b1 && b1.icon === "🧪" && b1.color === "#123456" &&
+            (b1.description || "") === newDesc,
+            b1 ? JSON.stringify({ d: (b1.description || "").slice(0, 40), i: b1.icon, c: b1.color }) : "нет доски");
+          await sleep(350);
+          check("после сохранения ошибка не показана, поля показывают сохранённые значения",
+            saveError() === "" && sbIcon.value === "🧪" && sbColor.value === "#123456",
+            saveError() || ("icon=" + sbIcon.value));
+
+          // rename: the changed name is the only field sent and the tab label follows
+          const newName = boardName + " New";
+          setInputValue(doc.querySelector('[data-board-setting-input="name"]'), newName);
+          await sleep(120);
+          click(saveBtn());
+          const savedName = await waitFor(async () => {
+            const b = await boardOnServer();
+            return !!b && b.name === newName;
+          });
+          const p2 = patchCallsFor()[1] || { body: null };
+          check("новое имя доски сохранено и в теле PATCH только name",
+            savedName && !!p2.body && Object.keys(p2.body).join(",") === "name" &&
+            p2.body.name === newName,
+            p2.body ? JSON.stringify(p2.body) : "нет второго PATCH");
+          await sleep(450);
+          const tabNow = doc.querySelector('.hlv-board-tab[data-board-slug="' + slug + '"]');
+          check("вкладка доски показывает новое имя после сохранения",
+            !!tabNow && (tabNow.textContent || "").indexOf(newName) !== -1,
+            tabNow ? tabNow.textContent : "нет вкладки");
+          // put the original name back so the archive-modal text check below
+          // still reads the name it knows
+          setInputValue(doc.querySelector('[data-board-setting-input="name"]'), boardName);
+          await sleep(120);
+          click(saveBtn());
+          await waitFor(async () => {
+            const b = await boardOnServer();
+            return !!b && b.name === boardName;
+          });
+          await sleep(300);
+
+          // backend refusal: an absolute path that does not exist is rejected
+          // by the route with its core message, shown inline, and nothing is
+          // optimistically applied
+          const patchesBeforeBad = patchCallsFor().length;
+          setInputValue(doc.querySelector('[data-board-setting-input="default_workdir"]'), "/nonexistent-hlv-dir-xyz");
+          await sleep(120);
+          click(saveBtn());
+          const errShown = await waitFor(() => saveError().indexOf("existing directory") !== -1);
+          check("ошибка бэкенда показана под формой (несуществующая рабочая папка)",
+            errShown && saveError().indexOf("existing directory") !== -1 &&
+            patchCallsFor().length === patchesBeforeBad + 1,
+            saveError() || "ошибки нет");
+          const bAfterErr = await boardOnServer();
+          check("после отказа сервер не изменён (рабочая папка осталась пустой)",
+            !!bAfterErr && !bAfterErr.default_workdir,
+            bAfterErr ? String(bAfterErr.default_workdir) : "нет доски");
+          check("после отказа в поле остаётся введённое значение (без оптимистичного обновления)",
+            doc.querySelector('[data-board-setting-input="default_workdir"]').value === "/nonexistent-hlv-dir-xyz");
+
+          // valid workdir save and clear round-trip through the form
+          setInputValue(doc.querySelector('[data-board-setting-input="default_workdir"]'), "/tmp");
+          await sleep(120);
+          click(saveBtn());
+          const savedWd = await waitFor(async () => {
+            const b = await boardOnServer();
+            return !!b && b.default_workdir === "/tmp";
+          });
+          const pWd = patchCallsFor()[patchCallsFor().length - 1] || { body: null };
+          check("валидная рабочая папка сохраняется через форму",
+            savedWd && !!pWd.body && pWd.body.default_workdir === "/tmp" &&
+            Object.keys(pWd.body).join(",") === "default_workdir",
+            pWd.body ? JSON.stringify(pWd.body) : "нет PATCH");
+          await sleep(250);
+          check("поле рабочей папки показывает сохранённое значение",
+            doc.querySelector('[data-board-setting-input="default_workdir"]').value === "/tmp",
+            doc.querySelector('[data-board-setting-input="default_workdir"]').value);
+          setInputValue(doc.querySelector('[data-board-setting-input="default_workdir"]'), "");
+          await sleep(120);
+          click(saveBtn());
+          const clearedWd = await waitFor(async () => {
+            const b = await boardOnServer();
+            return !!b && !b.default_workdir;
+          });
+          const pWdClear = patchCallsFor()[patchCallsFor().length - 1] || { body: null };
+          check("пустое поле рабочей папки очищает значение (\"\" в PATCH)",
+            clearedWd && !!pWdClear.body && pWdClear.body.default_workdir === "",
+            pWdClear.body ? JSON.stringify(pWdClear.body) : "нет PATCH");
+          await sleep(200);
 
           const archBtn = $('.hlv-board-archive[data-board-archive="' + slug + '"]');
           check("у временной доски есть кнопка архивации", !!archBtn);

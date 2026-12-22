@@ -1744,6 +1744,62 @@
   font-size: 0.75rem;
 }
 
+/* Editable settings rows: the control sits where the read-only value sits,
+   with an optional hint under it. The input keeps the dashboard's --color-*
+   variables (hlv-input already does); only its width is capped so a long
+   description does not stretch the whole pane. */
+.hlv-board-setting-field {
+  align-items: flex-start;
+}
+
+.hlv-board-setting-field .hlv-board-setting-label {
+  padding-top: 6px;
+}
+
+.hlv-board-setting-control {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 640px;
+}
+
+.hlv-board-setting-input {
+  max-width: 520px;
+}
+
+.hlv-board-setting-input-narrow {
+  max-width: 120px;
+}
+
+.hlv-board-setting-input-mono {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.75rem;
+}
+
+textarea.hlv-board-setting-input {
+  min-height: 46px;
+  max-width: 640px;
+}
+
+.hlv-board-setting-hint {
+  font-size: 0.68rem;
+  color: var(--color-muted-foreground);
+}
+
+/* Inline save error: sits above the actions row, stays until the next edit
+   or attempt. */
+.hlv-board-save-error {
+  max-width: 920px;
+  border: 1px solid var(--color-destructive, #d14a4a);
+  color: var(--color-destructive, #d14a4a);
+  padding: 6px 8px;
+  font-size: 0.76rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .hlv-board-settings-actions {
   display: flex;
   flex-wrap: wrap;

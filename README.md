@@ -909,11 +909,25 @@ the bar, and they apply **to every marked card**:
 - the **“archived”** checkbox lives beside the board list, in the same top block;
 - **a selected board has a tasks / settings switch** beside the board list and the
   “archived” checkbox. “задачи” is the usual list + card view; “настройки” replaces the
-  whole task view with the selected board's settings as returned by the bundled
-  `GET /api/plugins/kanban/boards`: name, slug, description, project, default workdir and
-  workspace kind, icon, colour, creation date, whether it is the core-current board, live
-  task counts by status, database path and archive flag. Clearing the board selection (or
+  whole task view with the selected board's settings. Clearing the board selection (or
   creating/opening a card) returns to the task view;
+- **the board's editable settings are a form** over the six fields Hermes actually lets you
+  change: name, description, icon (up to 4 characters, like the bundled create form),
+  colour, default workdir and the bound project (picked from this profile's projects, with a
+  “no project” option). The form loads the board's current values from
+  `GET /api/plugins/kanban/boards`. Name may not be empty; the workdir must be an absolute
+  path to an existing directory (`~` is expanded by the server); a bound project without an
+  explicit workdir fills the workdir from the project's primary path. “Сохранить” sends
+  `PATCH /api/plugins/hermes-logs-viewer/boards/<slug>` (the plugin's strict route) with
+  ONLY the fields that changed — omitted means unchanged, an empty string clears a field.
+  A refusal (400/404/422) is shown inline above the buttons and the draft stays as typed;
+  on success the pane is rebuilt from the returned board and the board tab label follows the
+  new name. “Сбросить” restores the board's current values without saving. `.hlv-board-save-error`;
+- **the remaining settings rows are read-only** and have no inputs: slug, workspace kind
+  (`default_workspace_kind`), creation date, whether it is the core-current board, live
+  task counts by status, database path and the archive flag. Unsupported fields (slug,
+  archived, created_at, db_path, counters) can therefore never be edited or sent from the
+  pane — the strict route rejects them with 422 anyway;
 - **archiving a board requires modal confirmation.** The “Отправить в архив” button in the
   settings pane only opens the confirmation dialog; “Отмена”, Escape or a backdrop click
   leaves the board untouched. “В архив” calls

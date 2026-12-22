@@ -147,6 +147,18 @@
       var parsed = JSON.parse(body);
       if (parsed && typeof parsed.error === "string") return parsed.error;
       if (parsed && typeof parsed.detail === "string") return parsed.detail;
+      // FastAPI's 422 detail is a LIST of {loc, msg, type}. Unwrap it into
+      // "field: message" so a settings form can show WHICH field was refused
+      // (an unsupported key included) instead of raw JSON.
+      if (parsed && Array.isArray(parsed.detail)) {
+        var parts = [];
+        parsed.detail.forEach(function (d) {
+          var loc = d && Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+          var msg = (d && d.msg) || "недопустимое значение";
+          parts.push((loc ? loc + ": " : "") + msg);
+        });
+        if (parts.length) return parts.join("; ");
+      }
     } catch (e) { /* not JSON — fall through to the raw body */ }
     return body || String(raw);
   }
@@ -912,6 +924,19 @@ function Page() {
     var boardNoteState = useState({ kind: "", text: "" });
     var boardNote = boardNoteState[0];
     var setBoardNote = boardNoteState[1];
+    // Board settings draft: the EDITABLE subset of the selected board (the six
+    // fields the strict PATCH /boards/{slug} accepts). `null` (or a draft of
+    // another board) means "no unsaved edits" — the pane then shows the board's
+    // current values. Read-only fields never enter the draft.
+    var boardDraftState = useState(null);
+    var boardDraft = boardDraftState[0];
+    var setBoardDraft = boardDraftState[1];
+    var boardSaveBusyState = useState(false);
+    var boardSaveBusy = boardSaveBusyState[0];
+    var setBoardSaveBusy = boardSaveBusyState[1];
+    var boardSaveErrorState = useState("");
+    var boardSaveError = boardSaveErrorState[0];
+    var setBoardSaveError = boardSaveErrorState[1];
 
     // One mapper for the bundled `/boards` payload. The settings pane reads
     // every field, so the full board object is kept here (not only the four
@@ -937,6 +962,24 @@ function Page() {
         counts: b.counts || {},
         total: typeof b.total === "number" ? b.total : 0,
         db_path: b.db_path || "",
+      };
+    }
+
+    // The editable subset of a board for the settings form. Only the six
+    // fields the strict PATCH accepts go in; read-only attributes (slug,
+    // created_at, archived, db_path, is_current, counts, total,
+    // default_workspace_kind, project_name) are never part of a draft and
+    // therefore can never be sent back.
+    function boardDraftFrom(b) {
+      if (!b) return null;
+      return {
+        slug: b.slug,
+        name: b.name || "",
+        description: b.description || "",
+        icon: b.icon || "",
+        color: b.color || "",
+        default_workdir: b.default_workdir || "",
+        project_id: b.project_id || "",
       };
     }
 
@@ -1430,6 +1473,8 @@ function Page() {
       setBoard(ALL_BOARDS);
       storeBoard(ALL_BOARDS);
       setBoardView("tasks");
+      setBoardDraft(null);
+      setBoardSaveError("");
     }, [boards, board]);
 
     // Escape closes the archive-board confirmation (unless the archive call is
@@ -3771,6 +3816,9 @@ function Page() {
               if (!next) setBoardView("tasks");
               setBoardNote({ kind: "", text: "" });
               setArchiveDoneNote({ kind: "", text: "" });
+              // A draft belongs to one board: never carry edits across a switch.
+              setBoardDraft(null);
+              setBoardSaveError("");
             },
           },
           boardLabel(b)
@@ -3826,6 +3874,8 @@ function Page() {
                 title: "настройки выбранной доски",
                 onClick: function () {
                   setBoardNote({ kind: "", text: "" });
+                  setBoardSaveError("");
+                  setBoardDraft(selectedBoard ? boardDraftFrom(selectedBoard) : null);
                   setBoardView("settings");
                 },
               },
@@ -5342,6 +5392,120 @@ function Page() {
       );
     }
 
+    // One EDITABLE settings row: label on the left, control (input / textarea
+    // / select) + hint on the right. Read-only attributes keep using
+    // boardSettingRow — a read-only value never gets an input, so it can never
+    // be put into the PATCH payload either.
+    function boardSettingField(key, label, control, hint) {
+      return el(
+        "div",
+        {
+          className: "hlv-board-setting hlv-board-setting-field",
+          "data-board-setting": key,
+        },
+        el("span", { className: "hlv-board-setting-label" }, label),
+        el(
+          "span",
+          { className: "hlv-board-setting-control" },
+          control,
+          hint
+            ? el("span", { className: "hlv-board-setting-hint" }, hint)
+            : null
+        )
+      );
+    }
+
+    // Re-read the annotated board list after a save and refresh the draft from
+    // the returned board: the server strips the name, resolves a workdir path
+    // and mirrors a project's primary path, so its answer is the truth.
+    function resyncBoardDraft(slug) {
+      loadBoards().then(function (r) {
+        if (!r || !r.boards) return;
+        for (var i = 0; i < r.boards.length; i++) {
+          if (r.boards[i].slug === slug) {
+            setBoardDraft(boardDraftFrom(mapBoard(r.boards[i])));
+            return;
+          }
+        }
+      }).catch(function () {});
+    }
+
+    // Save the edited board settings: PATCH the strict own route with ONLY the
+    // fields that changed (omitted = unchanged, "" = clear). No optimistic
+    // update — on an error the draft stays as typed and the message is shown
+    // inline; on success the draft is rebuilt from the returned board.
+    function saveBoardSettings() {
+      if (!selectedBoard || boardSaveBusy) return;
+      var base = boardDraftFrom(selectedBoard);
+      var draft = (boardDraft && boardDraft.slug === selectedBoard.slug)
+        ? boardDraft
+        : base;
+      var patch = {};
+      var name = String(draft.name == null ? "" : draft.name).trim();
+      if (!name) {
+        setBoardSaveError("Название доски не может быть пустым.");
+        return;
+      }
+      if (name !== String(base.name || "").trim()) patch.name = name;
+      if (String(draft.description || "") !== String(base.description || "")) {
+        patch.description = String(draft.description || "");
+      }
+      if (String(draft.icon || "") !== String(base.icon || "")) {
+        patch.icon = String(draft.icon || "");
+      }
+      if (String(draft.color || "") !== String(base.color || "")) {
+        patch.color = String(draft.color || "");
+      }
+      var wd = String(draft.default_workdir || "").trim();
+      // Same rule the backend enforces (absolute, `~` expanded by the server),
+      // checked here first so an obviously bad path does not cost a round trip.
+      if (wd && wd.charAt(0) !== "/" && wd.charAt(0) !== "~") {
+        setBoardSaveError(
+          "Рабочая папка должна быть абсолютным путём — например, /home/user/project."
+        );
+        return;
+      }
+      if (wd !== String(base.default_workdir || "")) patch.default_workdir = wd;
+      var pid = String(draft.project_id || "");
+      if (pid !== String(base.project_id || "")) patch.project_id = pid;
+      if (!Object.keys(patch).length) {
+        setBoardNote({ kind: "ok", text: "изменений нет — сохранять нечего" });
+        return;
+      }
+      var slug = selectedBoard.slug;
+      setBoardSaveBusy(true);
+      setBoardSaveError("");
+      setBoardNote({ kind: "", text: "" });
+      api("/boards/" + encodeURIComponent(slug), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      }).then(function (r) {
+        setBoardSaveBusy(false);
+        if (!r || r.__error || r.error || r.detail) {
+          var text = apiErrorText(r, "не удалось сохранить настройки доски");
+          // 404 от живого маршрута = старая копия роутера в процессе: как и у
+          // kill-worker, новый маршрут доезжает только после рестарта.
+          if (/^(Not Found|Method Not Allowed)$/i.test(text)) {
+            text = "маршрут сохранения настроек ещё не загружен — перезапустите dashboard";
+          }
+          setBoardSaveError(text);
+          return;
+        }
+        var saved = r.board || null;
+        if (saved) setBoardDraft(boardDraftFrom(saved));
+        setBoardNote({ kind: "ok", text: "настройки доски сохранены" });
+        resyncBoardDraft(slug);
+        setTimeout(function () {
+          setBoardNote(function (n) {
+            return n.kind === "ok" && n.text === "настройки доски сохранены"
+              ? { kind: "", text: "" }
+              : n;
+          });
+        }, 4000);
+      });
+    }
+
     var boardSettingsView = null;
     if (boardView === "settings" && selectedBoard) {
       var sbCounts = selectedBoard.counts || {};
@@ -5364,6 +5528,111 @@ function Page() {
         : selectedBoard.archived
           ? "Доска уже в архиве."
           : "Перед архивацией появится подтверждение. Задачи и файлы доски сохранятся.";
+
+      // Current draft of the EDITABLE fields; falls back to the board's own
+      // values when there are no unsaved edits (or the selection changed).
+      var sbDraft = (boardDraft && boardDraft.slug === selectedBoard.slug)
+        ? boardDraft
+        : boardDraftFrom(selectedBoard);
+      var sbSync = function (key, value) {
+        var next = Object.assign({}, sbDraft);
+        next[key] = value;
+        setBoardDraft(next);
+        if (boardSaveError) setBoardSaveError("");
+      };
+      var sbKeyDown = function (e) {
+        // Enter in a single-line input saves; Shift+Enter / textarea keep the
+        // newline. Escape leaves the draft alone.
+        if (e.key === "Enter" && e.target && e.target.tagName === "INPUT") {
+          e.preventDefault();
+          saveBoardSettings();
+        }
+      };
+      var sbNameInput = el("input", {
+        type: "text",
+        className: "hlv-input hlv-board-setting-input",
+        "data-board-setting-input": "name",
+        value: sbDraft.name,
+        disabled: boardSaveBusy,
+        placeholder: "название доски",
+        title: "Название доски (пустым быть не может)",
+        onChange: function (e) { sbSync("name", e.target.value); },
+        onKeyDown: sbKeyDown,
+      });
+      var sbDescInput = el("textarea", {
+        className: "hlv-input hlv-textarea hlv-board-setting-input",
+        "data-board-setting-input": "description",
+        rows: 2,
+        value: sbDraft.description,
+        disabled: boardSaveBusy,
+        placeholder: "описание доски (можно оставить пустым)",
+        onChange: function (e) { sbSync("description", e.target.value); },
+      });
+      var sbIconInput = el("input", {
+        type: "text",
+        className: "hlv-input hlv-board-setting-input hlv-board-setting-input-narrow",
+        "data-board-setting-input": "icon",
+        value: sbDraft.icon,
+        maxLength: 4,
+        disabled: boardSaveBusy,
+        placeholder: "эмодзи",
+        title: "Короткая иконка-эмодзи, до 4 символов",
+        onChange: function (e) { sbSync("icon", e.target.value); },
+        onKeyDown: sbKeyDown,
+      });
+      var sbColorInput = el("input", {
+        type: "text",
+        className: "hlv-input hlv-board-setting-input hlv-board-setting-input-narrow",
+        "data-board-setting-input": "color",
+        value: sbDraft.color,
+        disabled: boardSaveBusy,
+        placeholder: "#RRGGBB",
+        title: "Цвет доски (обычно hex, например #8b5cf6)",
+        onChange: function (e) { sbSync("color", e.target.value); },
+        onKeyDown: sbKeyDown,
+      });
+      var sbWorkdirInput = el("input", {
+        type: "text",
+        className: "hlv-input hlv-board-setting-input hlv-board-setting-input-mono",
+        "data-board-setting-input": "default_workdir",
+        value: sbDraft.default_workdir,
+        disabled: boardSaveBusy,
+        placeholder: "/абсолютный/путь",
+        title: "Абсолютный путь к существующей папке; пустое поле снимает значение",
+        onChange: function (e) { sbSync("default_workdir", e.target.value); },
+        onKeyDown: sbKeyDown,
+      });
+      var sbProjectOptions = [
+        el("option", { key: "__none", value: "" }, "— без проекта —"),
+      ];
+      var sbProjectSeen = !sbDraft.project_id;
+      (projects || []).forEach(function (p) {
+        if (p.id === sbDraft.project_id) sbProjectSeen = true;
+        sbProjectOptions.push(el(
+          "option",
+          { key: p.id, value: p.id, title: p.primary_path || "" },
+          p.name || p.slug || p.id
+        ));
+      });
+      // The bound project may be missing from the live list (archived project,
+      // another profile's store): keep it visible instead of silently showing
+      // a different project as selected.
+      if (!sbProjectSeen) {
+        sbProjectOptions.push(el(
+          "option",
+          { key: sbDraft.project_id, value: sbDraft.project_id },
+          selectedBoard.project_name || sbDraft.project_id
+        ));
+      }
+      var sbProjectSelect = el("select", {
+        className: "hlv-select hlv-input hlv-board-setting-input",
+        "data-board-setting-input": "project_id",
+        value: sbDraft.project_id,
+        disabled: boardSaveBusy,
+        title: "Привязка доски к проекту Hermes; пусто — без привязки",
+        onChange: function (e) { sbSync("project_id", e.target.value); },
+      }, sbProjectOptions);
+
       boardSettingsView = el(
         "div",
         {
@@ -5393,17 +5662,16 @@ function Page() {
         el(
           "div",
           { className: "hlv-board-settings-grid" },
-          boardSettingRow("name", "Название", selectedBoard.name || boardTitle(selectedBoard)),
+          boardSettingField("name", "Название", sbNameInput),
           boardSettingRow("slug", "Слаг", selectedBoard.slug, { mono: true }),
-          boardSettingRow("description", "Описание", selectedBoard.description),
-          boardSettingRow("project", "Проект", selectedBoard.project_name
-            ? selectedBoard.project_name +
-              (selectedBoard.project_id ? " (" + selectedBoard.project_id + ")" : "")
-            : ""),
-          boardSettingRow("workdir", "Рабочая папка", selectedBoard.default_workdir, { mono: true }),
+          boardSettingField("description", "Описание", sbDescInput),
+          boardSettingField("project", "Проект", sbProjectSelect,
+            "Проект этого профиля. Смена привязки без правки рабочей папки подставит его основной путь."),
+          boardSettingField("workdir", "Рабочая папка", sbWorkdirInput,
+            "Абсолютный путь к существующей папке. Пустое поле снимает значение."),
           boardSettingRow("workspace_kind", "Воркспейс по умолчанию", selectedBoard.default_workspace_kind),
-          boardSettingRow("icon", "Иконка", selectedBoard.icon),
-          boardSettingRow("color", "Цвет", selectedBoard.color, { mono: true }),
+          boardSettingField("icon", "Иконка", sbIconInput, "Эмодзи до 4 символов."),
+          boardSettingField("color", "Цвет", sbColorInput, "Обычно hex вида #8b5cf6."),
           boardSettingRow("created", "Создана", fmtDateTimeFull(selectedBoard.created_at)),
           boardSettingRow("current", "Текущая доска ядра", selectedBoard.is_current ? "да" : "нет"),
           boardSettingRow("total", "Задач (без архива)", String(selectedBoard.total)),
@@ -5412,9 +5680,47 @@ function Page() {
           boardSettingRow("db_path", "База данных", selectedBoard.db_path, { mono: true }),
           boardSettingRow("archived", "В архиве", selectedBoard.archived ? "да" : "нет")
         ),
+        boardSaveError
+          ? el(
+              "div",
+              {
+                className: "hlv-board-save-error",
+                role: "alert",
+                "data-board-save-error": "1",
+              },
+              boardSaveError
+            )
+          : null,
         el(
           "div",
           { className: "hlv-board-settings-actions" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "hlv-btn hlv-btn-primary hlv-board-save",
+              disabled: boardSaveBusy,
+              "data-board-save": "1",
+              title: "сохранить изменённые поля доски",
+              onClick: function () { saveBoardSettings(); },
+            },
+            boardSaveBusy ? "сохранение…" : "Сохранить"
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "hlv-btn hlv-board-save-reset",
+              disabled: boardSaveBusy,
+              "data-board-reset": "1",
+              title: "вернуть значения доски без сохранения",
+              onClick: function () {
+                setBoardDraft(boardDraftFrom(selectedBoard));
+                setBoardSaveError("");
+              },
+            },
+            "Сбросить"
+          ),
           el(
             "button",
             {
