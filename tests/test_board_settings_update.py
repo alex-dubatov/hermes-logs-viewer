@@ -23,7 +23,9 @@ Pinned here against a throwaway HERMES_KANBAN_HOME / HERMES_HOME:
     leaves workdir alone;
   * unknown board -> 404, malformed slug -> 400, archived board -> 404,
     corrupt board.json -> 500 without overwriting it; the ``default`` board is
-    editable and creates its board.json on first write.
+    editable and creates its board.json on first write;
+  * a stale ``db_path`` key already sitting in board.json is dropped on the
+    next save (it is derived on read, never persisted).
 
 Usage:
   python3 tests/test_board_settings_update.py
@@ -147,6 +149,20 @@ def main() -> int:
         "slug": "old", "name": "Old", "description": "", "icon": "", "color": "",
         "default_workdir": None, "project_id": None, "created_at": 1700000003,
         "archived": True,
+    })
+    stale_path = write_board(root, "stale", {
+        "slug": "stale",
+        "name": "Stale",
+        "description": "",
+        "icon": "",
+        "color": "",
+        "default_workdir": None,
+        "project_id": None,
+        "created_at": 1700000004,
+        "archived": False,
+        # A derived read-side annotation that an older build (or a manual edit)
+        # could have left in the metadata file. Saving must drop it.
+        "db_path": "/tmp/stale-should-be-dropped",
     })
     corrupt_path = root / "kanban" / "boards" / "corrupt" / "board.json"
     corrupt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -398,6 +414,28 @@ def main() -> int:
     (root / "kanban" / "boards" / "stub").mkdir(parents=True, exist_ok=True)
     r = patch("stub", {"name": "x"})
     check("directory without board.json: 404", r.status_code == 404, (r.status_code, r.json()))
+
+    # --- 12. stale derived keys already in board.json are dropped on write -----
+    # pins _write_board_meta's meta.pop("db_path", None): the file starts WITH
+    # a stale db_path, so the plain "db_path not in saved" check after a
+    # write-less test would be vacuous.
+    check("stale db_path fixture: key really present before the save",
+          json.loads(stale_path.read_text(encoding="utf-8")).get("db_path")
+          == "/tmp/stale-should-be-dropped")
+    r = patch("stale", {"name": "Stale Fixed"})
+    b = r.json().get("board", {})
+    saved = disk("stale")
+    check("stale db_path: PATCH one field succeeds", r.status_code == 200, (r.status_code, r.json()))
+    check("stale db_path: dropped from board.json on save",
+          "db_path" not in saved, saved.get("db_path"))
+    check("stale db_path: response carries the derived path, not the stale one",
+          b.get("db_path") == str(root / "kanban" / "boards" / "stale" / "kanban.db")
+          and b.get("db_path") != "/tmp/stale-should-be-dropped", b.get("db_path"))
+    check("stale db_path: the requested field is saved",
+          saved.get("name") == "Stale Fixed", saved.get("name"))
+    check("stale db_path: no temp files left in the board dir",
+          sorted(p.name for p in stale_path.parent.iterdir()) == ["board.json"],
+          sorted(p.name for p in stale_path.parent.iterdir()))
 
     failed = [n for n, ok in RESULTS if not ok]
     print(f"\n=== {len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed ===")

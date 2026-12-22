@@ -818,8 +818,34 @@ const TEST_ASSIGNEE = "default";
           check("относительная рабочая папка — ошибка показана до отправки запроса",
             saveError().indexOf("абсолютн") !== -1 && patchCallsFor().length === 0,
             saveError() || "ошибки нет");
-          setInputValue(sbWd, "");
+          // «Сбросить» once: clears the error and puts the workdir back, no PATCH
+          const patchesBeforeReset = patchCallsFor().length;
+          click($(".hlv-board-save-reset[data-board-reset]"));
+          await sleep(250);
+          check("«Сбросить» снимает ошибку и возвращает рабочую папку без запроса",
+            saveError() === "" &&
+            doc.querySelector('[data-board-setting-input="default_workdir"]').value === "" &&
+            patchCallsFor().length === patchesBeforeReset,
+            "err=" + saveError() + " wd=" +
+            doc.querySelector('[data-board-setting-input="default_workdir"]').value +
+            " patch=" + (patchCallsFor().length - patchesBeforeReset));
+          // and again with dirty text fields: draft reverts to the board's own values
+          const iconBeforeReset = doc.querySelector('[data-board-setting-input="icon"]').value;
+          setInputValue(doc.querySelector('[data-board-setting-input="name"]'), "Несохранённое имя");
+          setInputValue(doc.querySelector('[data-board-setting-input="icon"]'), "Z");
           await sleep(120);
+          check("черновик правил имя и иконку до сброса",
+            doc.querySelector('[data-board-setting-input="name"]').value === "Несохранённое имя" &&
+            doc.querySelector('[data-board-setting-input="icon"]').value === "Z");
+          click($(".hlv-board-save-reset[data-board-reset]"));
+          await sleep(250);
+          check("«Сбросить» возвращает значения доски до редактирования, не отправляя PATCH",
+            doc.querySelector('[data-board-setting-input="name"]').value === boardName &&
+            doc.querySelector('[data-board-setting-input="icon"]').value === iconBeforeReset &&
+            patchCallsFor().length === patchesBeforeReset,
+            "name=" + doc.querySelector('[data-board-setting-input="name"]').value +
+            " icon=" + doc.querySelector('[data-board-setting-input="icon"]').value +
+            " patch=" + (patchCallsFor().length - patchesBeforeReset));
 
           // success: change description/icon/color only
           const sbDesc = doc.querySelector('[data-board-setting-input="description"]');
@@ -934,6 +960,64 @@ const TEST_ASSIGNEE = "default";
             clearedWd && !!pWdClear.body && pWdClear.body.default_workdir === "",
             pWdClear.body ? JSON.stringify(pWdClear.body) : "нет PATCH");
           await sleep(200);
+
+          // project binding through the form: pick a live project, save, check
+          // the PATCH body carries ONLY project_id and the server mirrors the
+          // project's primary path into the workdir; then clear the binding.
+          const projList = ((await fetchJSON("/api/plugins/hermes-logs-viewer/projects")) || {}).projects || [];
+          const projPick = projList.find((p) => p && p.id && p.primary_path);
+          check("в списке проектов есть проект с основным путём для формы настроек",
+            !!projPick, projList.length + " проектов");
+          const sbProject = () => doc.querySelector('[data-board-setting-input="project_id"]');
+          if (projPick) {
+            setSelectValue(sbProject(), projPick.id);
+            await sleep(150);
+            const patchesBeforeBind = patchCallsFor().length;
+            click(saveBtn());
+            const bound = await waitFor(async () => {
+              const b = await boardOnServer();
+              return !!b && b.project_id === projPick.id;
+            });
+            const pProj = patchCallsFor()[patchesBeforeBind] || { body: null };
+            check("выбор проекта в форме: PATCH только с project_id",
+              bound && !!pProj.body &&
+              Object.keys(pProj.body).join(",") === "project_id" &&
+              pProj.body.project_id === projPick.id,
+              pProj.body ? JSON.stringify(pProj.body) : "нет PATCH");
+            const bBound = await boardOnServer();
+            check("выбор проекта в форме: сервер привязал проект и подставил основной путь",
+              !!bBound && bBound.project_name === projPick.name &&
+              bBound.default_workdir === projPick.primary_path,
+              bBound ? JSON.stringify({
+                p: bBound.project_id, n: bBound.project_name, w: bBound.default_workdir,
+              }) : "нет доски");
+            await sleep(450);
+            check("после привязки проекта select и поле папки показывают проект и путь",
+              !!sbProject() && sbProject().value === projPick.id &&
+              doc.querySelector('[data-board-setting-input="default_workdir"]').value === projPick.primary_path,
+              (sbProject() ? sbProject().value : "нет select") + " / " +
+              doc.querySelector('[data-board-setting-input="default_workdir"]').value);
+
+            setSelectValue(sbProject(), "");
+            await sleep(150);
+            const patchesBeforeUnbind = patchCallsFor().length;
+            click(saveBtn());
+            const unbound = await waitFor(async () => {
+              const b = await boardOnServer();
+              return !!b && !b.project_id;
+            });
+            const pUnbind = patchCallsFor()[patchesBeforeUnbind] || { body: null };
+            check("снятие проекта в форме: PATCH только с project_id пустой строкой",
+              unbound && !!pUnbind.body &&
+              Object.keys(pUnbind.body).join(",") === "project_id" &&
+              pUnbind.body.project_id === "",
+              pUnbind.body ? JSON.stringify(pUnbind.body) : "нет PATCH");
+            await sleep(350);
+            check("после снятия проекта рабочая папка осталась прежней",
+              doc.querySelector('[data-board-setting-input="default_workdir"]').value === projPick.primary_path &&
+              sbProject() && sbProject().value === "",
+              doc.querySelector('[data-board-setting-input="default_workdir"]').value);
+          }
 
           const archBtn = $('.hlv-board-archive[data-board-archive="' + slug + '"]');
           check("у временной доски есть кнопка архивации", !!archBtn);
