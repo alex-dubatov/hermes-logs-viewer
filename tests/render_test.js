@@ -186,7 +186,7 @@ const sdkFetch = function (p, opts) {
     return Promise.resolve(reply);
   }
   if (ARCHIVE_DONE_REPLY &&
-      /\/boards\/[^/]+\/archive-done(\?|$)/.test(p)) {
+      /\/archive-done(\?|$)/.test(p)) {
     let reply = ARCHIVE_DONE_REPLY;
     if (typeof reply === "function") reply = reply(p);
     if (reply && reply.__delayMs) {
@@ -1102,6 +1102,138 @@ const TEST_ASSIGNEE = "default";
               ? "data-archive-done=" + noBoardAgain.getAttribute("data-archive-done")
               : "кнопки нет");
         }
+
+        // --- no board selected: the button archives done cards on ALL boards
+        // through own POST /archive-done (no /boards/{slug} segment). Board A's
+        // first pair is already archived; seed a fresh pair on A while B still
+        // holds its original two done cards, so the merged view has both.
+        seed(slugA, [
+          ["t_adone3", "hlv-done: A done 3", "done", now - 10],
+          ["t_adone4", "hlv-done: A done 4", "done", now - 5],
+        ]);
+        let mergedRows = [];
+        for (let w = 0; w < 20; w++) {
+          await sleep(500);
+          mergedRows = $$(".hlv-row").filter((r) =>
+            ["t_adone3", "t_adone4", "t_atri1", "t_bdone1", "t_bdone2"]
+              .indexOf(r.getAttribute("data-task-id")) !== -1);
+          if (mergedRows.length === 5) break;
+        }
+        check("в смешанном списке видны карточки обеих досок",
+          mergedRows.length === 5, mergedRows.length + " строк");
+
+        // Fake of POST /archive-done: archives done rows on BOTH boards and
+        // answers the route's shape (flat ids + by_board for local status).
+        const fakeArchiveAll = () => {
+          const stamp = Math.floor(Date.now() / 1000);
+          const byBoard = {};
+          const flat = [];
+          for (const slug of [slugA, slugB]) {
+            const db = new DatabaseSync(path.join(KANBAN_BOARDS, slug, "kanban.db"));
+            const rows = db.prepare(
+              "SELECT id FROM tasks WHERE status = 'done' " +
+              "ORDER BY completed_at ASC, id ASC").all();
+            const ids = rows.map((r) => r.id);
+            const upd = db.prepare(
+              "UPDATE tasks SET status = 'archived', claim_lock = NULL, " +
+              "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, " +
+              "current_run_id = NULL WHERE id = ? AND status = 'done'");
+            const ev = db.prepare(
+              "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) " +
+              "VALUES (?, NULL, 'archived', NULL, ?)");
+            for (const id of ids) { upd.run(id); ev.run(id, stamp); }
+            db.close();
+            if (ids.length) { byBoard[slug] = ids; flat.push(...ids); }
+          }
+          return {
+            ok: true, board: null, boards: [slugA, slugB],
+            archived: flat.length, ids: flat, by_board: byBoard,
+          };
+        };
+
+        const noBoardBtn = () => $(".hlv-archive-done");
+        const allAsked = [];
+        let allAnswer = false;
+        dom.window.confirm = (m) => { allAsked.push(String(m)); return allAnswer; };
+        const allPostsBefore = POSTS.length;
+        ARCHIVE_DONE_REPLY = fakeArchiveAll;
+        click(noBoardBtn());
+        await sleep(200);
+        check("без доски клик спрашивает подтверждение для всех досок",
+          allAsked.length === 1 && /всех досках/.test(allAsked[0]), allAsked[0]);
+        check("отмена не отправляет запрос архивации всех досок",
+          POSTS.slice(allPostsBefore).filter((x) =>
+            /archive-done/.test(x.path)).length === 0);
+        const stillDoneA = await fetchJSON(
+          "/api/plugins/kanban/tasks/t_adone3?board=" + encodeURIComponent(slugA));
+        check("после отмены карточка доски A осталась done",
+          !!stillDoneA.task && stillDoneA.task.status === "done",
+          stillDoneA.task && stillDoneA.task.status);
+
+        allAnswer = true;
+        click(noBoardBtn());
+        let allStates = [];
+        for (let w = 0; w < 20; w++) {
+          await sleep(400);
+          const ra3 = await fetchJSON(
+            "/api/plugins/kanban/tasks/t_adone3?board=" + encodeURIComponent(slugA));
+          const ra4 = await fetchJSON(
+            "/api/plugins/kanban/tasks/t_adone4?board=" + encodeURIComponent(slugA));
+          const rb1 = await fetchJSON(
+            "/api/plugins/kanban/tasks/t_bdone1?board=" + encodeURIComponent(slugB));
+          const rb2 = await fetchJSON(
+            "/api/plugins/kanban/tasks/t_bdone2?board=" + encodeURIComponent(slugB));
+          allStates = [
+            ra3.task && ra3.task.status, ra4.task && ra4.task.status,
+            rb1.task && rb1.task.status, rb2.task && rb2.task.status,
+          ];
+          if (allStates.every((s) => s === "archived")) break;
+        }
+        const allPost = POSTS.slice(allPostsBefore).filter((x) =>
+          /\/hermes-logs-viewer\/archive-done$/.test(x.path)).pop();
+        check("без доски POST уходит на own-маршрут /archive-done",
+          !!allPost &&
+            allPost.path === "/api/plugins/hermes-logs-viewer/archive-done",
+          allPost && allPost.path);
+        check("без доски архивируются done-карточки обеих досок",
+          allStates.length === 4 && allStates.every((s) => s === "archived"),
+          allStates.join(" / "));
+        const stillTriage = await fetchJSON(
+          "/api/plugins/kanban/tasks/t_atri1?board=" + encodeURIComponent(slugA));
+        check("без доски не-done карточка осталась triage",
+          !!stillTriage.task && stillTriage.task.status === "triage",
+          stillTriage.task && stillTriage.task.status);
+
+        let allNote = "";
+        for (let w = 0; w < 15; w++) {
+          await sleep(400);
+          allNote = (($(".hlv-archive-done-note") || {}).textContent || "");
+          if (allNote.indexOf("архивировано 4") !== -1 &&
+              !doc.querySelector('.hlv-row[data-task-id="t_adone3"]') &&
+              !doc.querySelector('.hlv-row[data-task-id="t_bdone1"]')) break;
+        }
+        check("UI сообщает об успехе для всех досок (архивировано 4)",
+          allNote.indexOf("архивировано 4") !== -1, allNote);
+        check("список обновился: архивные карточки обеих досок ушли из выдачи",
+          !doc.querySelector('.hlv-row[data-task-id="t_adone3"]') &&
+          !doc.querySelector('.hlv-row[data-task-id="t_adone4"]') &&
+          !doc.querySelector('.hlv-row[data-task-id="t_bdone1"]') &&
+          !doc.querySelector('.hlv-row[data-task-id="t_bdone2"]') &&
+          !!doc.querySelector('.hlv-row[data-task-id="t_atri1"]'));
+
+        // Repeat with nothing left to archive: idempotent empty answer.
+        click(noBoardBtn());
+        let emptyAllNote = "";
+        for (let w = 0; w < 12; w++) {
+          await sleep(400);
+          emptyAllNote = (($(".hlv-archive-done-note") || {}).textContent || "");
+          if (emptyAllNote.indexOf("готовых задач нет") !== -1) break;
+        }
+        check("повторный клик без доски сообщает «готовых задач нет»",
+          emptyAllNote.indexOf("готовых задач нет") !== -1, emptyAllNote);
+
+        dom.window.confirm = realConfirm;
+        ARCHIVE_DONE_REPLY = null;
       }
     } finally {
       ARCHIVE_DONE_REPLY = null;

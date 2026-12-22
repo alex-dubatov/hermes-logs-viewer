@@ -6421,27 +6421,36 @@ function Page() {
       step();
     }
 
-    // «Done -> Archive»: one click archives EVERY card of the selected board
-    // whose status is exactly `done`, server-side, in a single route call.
+    // «Done -> Archive»: one click archives EVERY card whose status is
+    // exactly `done`, server-side, in a single route call. With a board
+    // selected the call is scoped to that board; with no board (the merged
+    // view) it archives done cards on every board via own POST /archive-done.
     // Confirmation first (same window.confirm the other destructive actions
     // use), then a busy state on the button until the answer lands; the list
     // is refreshed immediately and the board counts are re-read so the header
     // and settings pane agree with the server.
     function archiveDoneForBoard() {
       var slug = boardRef.current;
-      if (!slug || slug === ALL_BOARDS || archiveDoneBusy) return;
+      if (archiveDoneBusy) return;
+      var allBoards = !slug || slug === ALL_BOARDS;
       var bmeta = null;
-      for (var bi = 0; bi < boards.length; bi++) {
-        if (boards[bi].slug === slug) { bmeta = boards[bi]; break; }
+      var label = "";
+      if (!allBoards) {
+        for (var bi = 0; bi < boards.length; bi++) {
+          if (boards[bi].slug === slug) { bmeta = boards[bi]; break; }
+        }
+        label = bmeta ? boardTitle(bmeta) : slug;
       }
-      var label = bmeta ? boardTitle(bmeta) : slug;
-      if (!window.confirm(
-        "Отправить все задачи в статусе done в архив на доске «" + label + "»?")) {
+      if (!window.confirm(allBoards
+        ? "Отправить все задачи в статусе done в архив на всех досках?"
+        : "Отправить все задачи в статусе done в архив на доске «" + label + "»?")) {
         return;
       }
       setArchiveDoneNote({ kind: "", text: "" });
       setArchiveDoneBusy(true);
-      api("/boards/" + encodeURIComponent(slug) + "/archive-done", {
+      api(allBoards
+        ? "/archive-done"
+        : "/boards/" + encodeURIComponent(slug) + "/archive-done", {
         method: "POST",
       }).then(function (r) {
         setArchiveDoneBusy(false);
@@ -6467,9 +6476,21 @@ function Page() {
             ? "архивировано " + n + " " + plural(n, "задача", "задачи", "задач")
             : "готовых задач нет — архивировать нечего",
         });
-        if (n && Array.isArray(r.ids)) {
+        if (n) {
           var okKeys = {};
-          r.ids.forEach(function (id) { okKeys[slug + "/" + id] = true; });
+          if (allBoards) {
+            // Every moved id needs its board slug for taskKey(); the route
+            // answers by_board for exactly this.
+            var byBoard = r.by_board || {};
+            for (var bs in byBoard) {
+              if (!Object.prototype.hasOwnProperty.call(byBoard, bs)) continue;
+              (byBoard[bs] || []).forEach(function (id) {
+                okKeys[bs + "/" + id] = true;
+              });
+            }
+          } else if (Array.isArray(r.ids)) {
+            r.ids.forEach(function (id) { okKeys[slug + "/" + id] = true; });
+          }
           applyLocalStatus(okKeys, "archived");
         }
         if (reloadTasksRef.current) reloadTasksRef.current();

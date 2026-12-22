@@ -1068,7 +1068,8 @@ Our own `plugin_api.py` serves exactly what the bundled plugin lacks:
 | `DELETE /tasks/{id}/comments/{cid}` | delete one comment (+ its paired `commented` event); `409` when the worker has already seen it, unless `force=1` |
 | `GET /projects[?board=]` | projects with their `board_slug` and `primary_is_repo` — what the bundled plugin lacks (see below) |
 | `POST /tasks/{id}/kill-worker?board=…` | kill the card's worker **process tree** and bring the board in line: claim released, run closed as `killed`, a sticky `blocked` event (see “оборвать воркер”) |
-| `POST /boards/{slug}/archive-done` | archive every card with status exactly `done` on ONE board — the “Done -> Archive” button under the task list (board-scoped, idempotent; 0 on an empty done list) |
+| `POST /boards/{slug}/archive-done` | archive every card with status exactly `done` on ONE board — the “Done -> Archive” button under the task list when a board is selected (board-scoped, idempotent; 0 on an empty done list) |
+| `POST /archive-done` | the same “Done -> Archive” button with **no board selected**: archives every `done` card on **every** board (one transaction per board, committed together — a failure on any board rolls the whole call back; answers `by_board` for per-board ids; idempotent) |
 | `GET /transcript` | the card's live transcript from the owner profile's store (see below) |
 | `GET /tasks/{id}/live` | tokens of the **current** model call: the live reasoning block (see below) |
 

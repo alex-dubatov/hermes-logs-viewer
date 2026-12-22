@@ -326,6 +326,159 @@ CREATE TABLE task_runs (
           status_of(half_db, "t_half001")["status"] == "done",
           status_of(half_db, "t_half001"))
 
+    # --- 7. no board selected: POST /archive-done --------------------------
+    # «Done -> Archive» on the merged (no board) view archives done cards on
+    # EVERY board in one call. The per-board route above is untouched; this
+    # section walks a fresh HERMES_KANBAN_HOME so the broken/half boards of the
+    # earlier sections do not interfere.
+    def archive_all():
+        return client.post("/archive-done")
+
+    root_all = tmp / "hermes-all"
+    root_all.mkdir()
+    os.environ["HERMES_KANBAN_HOME"] = str(root_all)
+
+    all_default_db = root_all / "kanban.db"
+    all_alpha_db = root_all / "kanban" / "boards" / "alpha" / "kanban.db"
+    all_beta_db = root_all / "kanban" / "boards" / "beta" / "kanban.db"
+    all_empty_db = root_all / "kanban" / "boards" / "empty" / "kanban.db"
+    for p in (all_default_db, all_alpha_db, all_beta_db, all_empty_db):
+        make_board(p)
+
+    add_task(all_default_db, "t_all_done1", "done", completed_at=1700000100,
+             claim_lock="Alex-U:9", worker_pid=222, worker_started_at="boot:9")
+    add_task(all_default_db, "t_all_todo", "todo")
+    add_task(all_default_db, "t_all_oldarch", "archived", completed_at=1700000001)
+    con = sqlite3.connect(str(all_default_db))
+    con.execute(
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+        "VALUES ('t_all_oldarch', NULL, 'archived', NULL, 1700000001)"
+    )
+    con.commit()
+    con.close()
+
+    add_task(all_alpha_db, "t_al_done1", "done", completed_at=1700000200,
+             current_run_id=88)
+    add_task(all_alpha_db, "t_al_done2", "done", completed_at=1700000150)
+    add_task(all_alpha_db, "t_al_ready", "ready")
+    al_run_id = add_open_run(all_alpha_db, "t_al_done1")
+
+    add_task(all_beta_db, "t_be_done1", "done", completed_at=1700000300)
+    add_task(all_beta_db, "t_be_review", "review")
+    add_task(all_beta_db, "t_be_blocked", "blocked")
+
+    add_task(all_empty_db, "t_em_todo", "todo")
+
+    r_all = archive_all()
+    body_all = r_all.json()
+    check("all boards: 200 OK", r_all.status_code == 200, r_all.status_code)
+    check("all boards: ok=true, board=null",
+          body_all.get("ok") is True and body_all.get("board") is None, body_all)
+    check("all boards: boards lists every board consulted",
+          body_all.get("boards") == ["default", "alpha", "beta", "empty"],
+          body_all.get("boards"))
+    check("all boards: archived=4 across the three boards with done cards",
+          body_all.get("archived") == 4, body_all)
+    check("all boards: ids are exactly the four done cards in board order",
+          body_all.get("ids") == [
+              "t_all_done1", "t_al_done2", "t_al_done1", "t_be_done1"],
+          body_all.get("ids"))
+    check("all boards: by_board names only boards that had done cards",
+          body_all.get("by_board") == {
+              "default": ["t_all_done1"],
+              "alpha": ["t_al_done2", "t_al_done1"],
+              "beta": ["t_be_done1"],
+          }, body_all.get("by_board"))
+
+    for path, tid in ((all_default_db, "t_all_done1"),
+                      (all_alpha_db, "t_al_done1"),
+                      (all_alpha_db, "t_al_done2"),
+                      (all_beta_db, "t_be_done1")):
+        st = status_of(path, tid)
+        check(f"all boards: {tid} -> archived", st and st["status"] == "archived", st)
+        check(f"all boards: {tid} cleared claim/worker fields",
+              st and st["claim_lock"] is None and st["claim_expires"] is None and
+              st["worker_pid"] is None and st["worker_started_at"] is None and
+              st["current_run_id"] is None, st)
+        check(f"all boards: {tid} has exactly one archived event",
+              archived_event_count(path, tid) == 1,
+              archived_event_count(path, tid))
+    rs_al = run_state(all_alpha_db, al_run_id)
+    check("all boards: open run of archived card closed as reclaimed",
+          rs_al and rs_al["outcome"] == "reclaimed" and rs_al["ended_at"] is not None,
+          rs_al)
+
+    for path, tid, want in (
+            (all_default_db, "t_all_todo", "todo"),
+            (all_default_db, "t_all_oldarch", "archived"),
+            (all_alpha_db, "t_al_ready", "ready"),
+            (all_beta_db, "t_be_review", "review"),
+            (all_beta_db, "t_be_blocked", "blocked"),
+            (all_empty_db, "t_em_todo", "todo")):
+        st = status_of(path, tid)
+        check(f"all boards: {tid} stays {want}", st and st["status"] == want, st)
+    check("all boards: already-archived card got no second event",
+          archived_event_count(all_default_db, "t_all_oldarch") == 1,
+          archived_event_count(all_default_db, "t_all_oldarch"))
+
+    r_all2 = archive_all()
+    b_all2 = r_all2.json()
+    check("all boards repeat: 200 with archived=0, ids=[], by_board={}",
+          r_all2.status_code == 200 and b_all2.get("archived") == 0 and
+          b_all2.get("ids") == [] and b_all2.get("by_board") == {}, b_all2)
+    check("all boards repeat: no duplicate archived events",
+          archived_event_count(all_default_db, "t_all_done1") == 1 and
+          archived_event_count(all_alpha_db, "t_al_done1") == 1 and
+          archived_event_count(all_beta_db, "t_be_done1") == 1)
+
+    # A malformed board (no tasks table) anywhere makes the WHOLE call fail
+    # and rolls the already-updated boards back: no half-archived state.
+    root_fail = tmp / "hermes-all-fail"
+    fail_alpha_db = root_fail / "kanban" / "boards" / "alpha" / "kanban.db"
+    fail_broken_db = root_fail / "kanban" / "boards" / "broken" / "kanban.db"
+    make_board(fail_alpha_db)
+    make_board(fail_broken_db, schema="CREATE TABLE not_tasks (id TEXT PRIMARY KEY);")
+    add_task(fail_alpha_db, "t_fa_done1", "done", completed_at=1700000100)
+    os.environ["HERMES_KANBAN_HOME"] = str(root_fail)
+    r_fail = archive_all()
+    check("all boards with one broken DB -> 500", r_fail.status_code == 500, r_fail.status_code)
+    check("  error names the write failure",
+          "write failed" in (r_fail.json().get("error") or ""), r_fail.json())
+    check("  healthy board rolled back: its card stays done",
+          status_of(fail_alpha_db, "t_fa_done1")["status"] == "done",
+          status_of(fail_alpha_db, "t_fa_done1"))
+    check("  healthy board got no archived event",
+          archived_event_count(fail_alpha_db, "t_fa_done1") == 0,
+          archived_event_count(fail_alpha_db, "t_fa_done1"))
+
+    # No boards at all: an ordinary empty answer, not an error.
+    root_none = tmp / "hermes-all-empty"
+    root_none.mkdir()
+    os.environ["HERMES_KANBAN_HOME"] = str(root_none)
+    r_none = archive_all()
+    b_none = r_none.json()
+    check("no boards at all: 200 with archived=0, ids=[], by_board={}",
+          r_none.status_code == 200 and b_none.get("ok") is True and
+          b_none.get("archived") == 0 and b_none.get("ids") == [] and
+          b_none.get("by_board") == {} and b_none.get("boards") == [], b_none)
+
+    # The per-board route still scopes to one board from this same home.
+    root_scope = tmp / "hermes-scope"
+    sc_a = root_scope / "kanban" / "boards" / "alpha" / "kanban.db"
+    sc_b = root_scope / "kanban" / "boards" / "beta" / "kanban.db"
+    make_board(sc_a)
+    make_board(sc_b)
+    add_task(sc_a, "t_sc_a_done", "done", completed_at=1700000100)
+    add_task(sc_b, "t_sc_b_done", "done", completed_at=1700000200)
+    os.environ["HERMES_KANBAN_HOME"] = str(root_scope)
+    r_sc = archive("alpha")
+    b_sc = r_sc.json()
+    check("per-board route still archives only the named board",
+          r_sc.status_code == 200 and b_sc.get("archived") == 1 and
+          b_sc.get("ids") == ["t_sc_a_done"] and
+          status_of(sc_a, "t_sc_a_done")["status"] == "archived" and
+          status_of(sc_b, "t_sc_b_done")["status"] == "done", b_sc)
+
     failed = [n for n, ok in RESULTS if not ok]
     print(f"\n=== {len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed ===")
     if failed:

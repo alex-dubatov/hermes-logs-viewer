@@ -113,6 +113,21 @@ Endpoints:
      appended. 400 on a malformed slug, 404 when the board has no database,
      500 when the DB write fails.
 
+  POST /archive-done                 -> {"ok": true, "board": null,
+                                          "boards": [<slug>…], "archived": <int>,
+                                          "ids": [<task ids>], "by_board": {<slug>: [<ids>]}}
+     Archive EVERY task whose status is exactly ``done`` on EVERY board — the
+     same "Done -> Archive" button when no board is selected (the merged view).
+
+     One transaction per board, all committed together: every board's done
+     rows are locked (``BEGIN IMMEDIATE``), updated, and only then committed;
+     a DB error on any board rolls the whole call back so no board is left
+     half-archived. Unlike the per-board route, which returns 404 for a board
+     with no database, this one walks ``_board_slugs()`` — the boards that
+     exist — so a missing board is simply not part of the call. ``by_board``
+     names only boards that actually had done cards; ``ids`` is their flat
+     list. Idempotent, and the per-board route keeps its own scoping.
+
   POST /tasks/{task_id}/kill-worker?board=default
         -> {"ok": true, "task_id", "board", "killed": [pid…],
             "claim_released": bool, "status": "blocked", "message"}
@@ -1417,37 +1432,7 @@ async def archive_done_tasks(slug: str):
             )
         try:
             with con:  # one transaction: all done cards move or none do
-                rows = con.execute(
-                    "SELECT id FROM tasks WHERE status = 'done' "
-                    "ORDER BY completed_at ASC, id ASC"
-                ).fetchall()
-                ids = [r["id"] for r in rows]
-                now = int(time.time())
-                for tid in ids:
-                    con.execute(
-                        "UPDATE tasks SET status = 'archived', "
-                        "    claim_lock = NULL, claim_expires = NULL, "
-                        "    worker_pid = NULL, worker_started_at = NULL, "
-                        "    current_run_id = NULL "
-                        "WHERE id = ? AND status = 'done'",
-                        (tid,),
-                    )
-                    # A done card normally has no open run; close one if a
-                    # forced dashboard completion left it behind, mirroring
-                    # kanban_db._end_run(..., outcome='reclaimed').
-                    con.execute(
-                        "UPDATE task_runs SET status = 'reclaimed', "
-                        "    outcome = 'reclaimed', "
-                        "    summary = 'task archived with run still active', "
-                        "    ended_at = ?, claim_expires = NULL "
-                        "WHERE task_id = ? AND ended_at IS NULL",
-                        (now, tid),
-                    )
-                    con.execute(
-                        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
-                        "VALUES (?, NULL, 'archived', NULL, ?)",
-                        (tid, now),
-                    )
+                ids = _archive_done_in_conn(con)
         except sqlite3.Error as e:
             return JSONResponse(
                 {"error": f"write failed: {e}"}, status_code=500
@@ -1455,6 +1440,109 @@ async def archive_done_tasks(slug: str):
         finally:
             con.close()
         return {"ok": True, "board": norm, "archived": len(ids), "ids": ids}
+
+    return await asyncio.to_thread(_run)
+
+
+def _archive_done_in_conn(con: sqlite3.Connection) -> List[str]:
+    """Move this connection's ``done`` cards to ``archived``; return their ids.
+
+    Runs inside the caller's transaction (the caller commits/rolls back), so
+    an error anywhere in here leaves the board exactly as it was. The row
+    shape matches ``kanban_db.archive_task``: status ``archived``, claim and
+    worker columns cleared, current run cleared, and one ``archived`` event.
+    """
+    rows = con.execute(
+        "SELECT id FROM tasks WHERE status = 'done' "
+        "ORDER BY completed_at ASC, id ASC"
+    ).fetchall()
+    ids = [r["id"] for r in rows]
+    now = int(time.time())
+    for tid in ids:
+        con.execute(
+            "UPDATE tasks SET status = 'archived', "
+            "    claim_lock = NULL, claim_expires = NULL, "
+            "    worker_pid = NULL, worker_started_at = NULL, "
+            "    current_run_id = NULL "
+            "WHERE id = ? AND status = 'done'",
+            (tid,),
+        )
+        # A done card normally has no open run; close one if a forced
+        # dashboard completion left it behind, mirroring
+        # kanban_db._end_run(..., outcome='reclaimed').
+        con.execute(
+            "UPDATE task_runs SET status = 'reclaimed', "
+            "    outcome = 'reclaimed', "
+            "    summary = 'task archived with run still active', "
+            "    ended_at = ?, claim_expires = NULL "
+            "WHERE task_id = ? AND ended_at IS NULL",
+            (now, tid),
+        )
+        con.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, NULL, 'archived', NULL, ?)",
+            (tid, now),
+        )
+    return ids
+
+
+@router.post("/archive-done")
+async def archive_done_all_boards():
+    """Archive every ``done`` task on EVERY board — "Done -> Archive" with no
+    board selected (the merged view).
+
+    The per-board route above stays untouched; this one drives the same
+    helper over every board ``_board_slugs()`` reports. Each board gets its
+    own transaction and all transactions commit together: the write locks are
+    taken first (``BEGIN IMMEDIATE``), the rows are updated, and only then is
+    anything committed — so a DB error on any board rolls every board in the
+    call back instead of leaving the archive half-applied.
+
+    Idempotent and status-scoped exactly like the single-board route: only
+    rows whose status is literally ``done`` are selected and updated; every
+    other status (and already-archived cards) is left alone.
+    """
+    def _run():
+        slugs = _board_slugs()
+        cons: List[tuple] = []
+        by_board: dict = {}
+        try:
+            for slug in slugs:
+                db_path = _board_db_path(slug)
+                if not db_path.exists():
+                    continue
+                con = _rw_connect(db_path)
+                cons.append((slug, con))
+                # Take the write lock before reading the done set, so a card
+                # completed between SELECT and UPDATE cannot slip past us.
+                con.execute("BEGIN IMMEDIATE")
+            for slug, con in cons:
+                ids = _archive_done_in_conn(con)
+                if ids:
+                    by_board[slug] = ids
+            for _, con in cons:
+                con.commit()
+        except sqlite3.Error as e:
+            for _, con in cons:
+                try:
+                    con.rollback()
+                except sqlite3.Error:
+                    pass
+            return JSONResponse(
+                {"error": f"write failed: {e}"}, status_code=500
+            )
+        finally:
+            for _, con in cons:
+                con.close()
+        ids = [tid for slug, _ in cons for tid in by_board.get(slug, [])]
+        return {
+            "ok": True,
+            "board": None,
+            "boards": [s for s, _ in cons],
+            "archived": len(ids),
+            "ids": ids,
+            "by_board": by_board,
+        }
 
     return await asyncio.to_thread(_run)
 
